@@ -1,0 +1,777 @@
+import { Ionicons } from '@expo/vector-icons';
+import { File, Paths } from 'expo-file-system';
+import { Image } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { ComponentRef, useCallback, useRef, useState } from 'react';
+import {
+  Alert,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { captureRef } from 'react-native-view-shot';
+
+import VideoEncoder from '../../../modules/video-encoder';
+
+import { AppHeader } from '@/components/app-header';
+import { PrimaryButton } from '@/components/auth-ui';
+import { getSession } from '@/lib/auth';
+import { cancelProjectReminders, syncProjectReminders } from '@/lib/notifications';
+import {
+  bannerText,
+  deleteProject,
+  fillSlot,
+  getProject,
+  isReady,
+  Project,
+  setFinalVideo,
+  slotStates,
+  SlotState,
+} from '@/lib/projects';
+import { colors, palette } from '@/lib/theme';
+import { VideoSlide, VIDEO_H, VIDEO_W } from '@/components/video-slide';
+
+const tileColors = [palette.blue300, palette.ochre300, palette.blue100, palette.ochre200];
+const avatarBg = [palette.blue100, palette.ochre100, '#D9C6A8'];
+const avatarFg = [palette.blue500, palette.ochre500, palette.ochre500];
+
+function photoFileName(projectId: string, slotIndex: number): string {
+  return `${projectId}-${slotIndex}-${Date.now()}.jpg`;
+}
+
+export default function ProjectScreen() {
+  const { id, shot } = useLocalSearchParams<{ id: string; shot?: string }>();
+  const [username, setUsername] = useState<string | null>(null);
+  const [project, setProject] = useState<Project | null>(null);
+  const [states, setStates] = useState<SlotState[]>([]);
+  const [banner, setBanner] = useState('');
+  // Чтобы камера из уведомления не открывалась повторно на том же экране.
+  const handledShot = useRef<string | null>(null);
+
+  // Генерация видео: какой кадр сейчас отрисован для съёмки view-shot'ом.
+  const [generating, setGenerating] = useState(false);
+  const [progress, setProgress] = useState('');
+  const [slideIndex, setSlideIndex] = useState<number | null>(null);
+  const slideRef = useRef<ComponentRef<typeof View>>(null);
+  const slideReadyRef = useRef<(() => void) | null>(null);
+
+  const applyProject = useCallback((p: Project) => {
+    setProject({ ...p });
+    setStates(slotStates(p));
+    setBanner(bannerText(p));
+  }, []);
+
+  const savePhoto = useCallback(
+    async (proj: Project, user: string, slotIndex: number, uri: string) => {
+      try {
+        // Снимок лежит в кэше, который система может очистить, —
+        // копируем в постоянную папку приложения.
+        const src = new File(uri);
+        const dest = new File(Paths.document, photoFileName(proj.id, slotIndex));
+        await src.copy(dest);
+        const previous = proj.slots[slotIndex]?.takes[user]?.uri;
+        const updated = await fillSlot(user, proj.id, slotIndex, dest.uri);
+        if (updated) {
+          applyProject(updated);
+          syncProjectReminders(updated, user);
+        }
+        // При замене фото подчищаем старый файл.
+        if (previous && previous !== dest.uri) {
+          try {
+            new File(previous).delete();
+          } catch {
+            // файла уже нет — не страшно
+          }
+        }
+      } catch {
+        Alert.alert('Could not save photo', 'Please try again.');
+      }
+    },
+    [applyProject]
+  );
+
+  const takePhoto = useCallback(
+    async (proj: Project, user: string, slotIndex: number) => {
+      const permission = await ImagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert(
+          'Camera access needed',
+          'Allow camera access in system settings to take photos for this project.'
+        );
+        return;
+      }
+
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        quality: 0.8,
+      });
+      if (result.canceled) return;
+      await savePhoto(proj, user, slotIndex, result.assets[0].uri);
+    },
+    [savePhoto]
+  );
+
+  const pickFromLibrary = useCallback(
+    async (proj: Project, user: string, slotIndex: number) => {
+      // Системный пикер фото не требует разрешений.
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.8,
+      });
+      if (result.canceled) return;
+      await savePhoto(proj, user, slotIndex, result.assets[0].uri);
+    },
+    [savePhoto]
+  );
+
+  // Спрашивает, откуда взять фото: снять сейчас или выбрать из фотоплёнки.
+  const addPhoto = useCallback(
+    (proj: Project, user: string, slotIndex: number) => {
+      Alert.alert(`Photo for ${proj.slots[slotIndex].label}`, undefined, [
+        { text: 'Take photo', onPress: () => takePhoto(proj, user, slotIndex) },
+        {
+          text: 'Choose from library',
+          onPress: () => pickFromLibrary(proj, user, slotIndex),
+        },
+        { text: 'Cancel', style: 'cancel' },
+      ]);
+    },
+    [takePhoto, pickFromLibrary]
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      getSession().then((user) => {
+        if (!user) {
+          router.replace('/');
+          return;
+        }
+        if (active) setUsername(user);
+        if (id) {
+          getProject(user, id).then((p) => {
+            if (!active || !p) return;
+            applyProject(p);
+            // Планируем локальные напоминания на незаполненные отсечки.
+            syncProjectReminders(p, user);
+
+            // Пришли из уведомления — сразу открываем камеру нужной отсечки.
+            const shotKey = `${id}:${shot ?? ''}`;
+            if (shot !== undefined && handledShot.current !== shotKey) {
+              handledShot.current = shotKey;
+              const index = parseInt(shot, 10);
+              const slot = p.slots[index];
+              if (
+                slot &&
+                !slot.takes[user] &&
+                slotStates(p)[index] === 'open'
+              ) {
+                takePhoto(p, user, index);
+              }
+            }
+          });
+        }
+      });
+      return () => {
+        active = false;
+      };
+    }, [id, shot, applyProject, takePhoto])
+  );
+
+  // Отрисовывает кадр slideIndex и ждёт, пока его фото загрузятся.
+  function renderSlide(index: number): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        // Небольшая пауза, чтобы кадр точно успел отрисоваться.
+        setTimeout(resolve, 60);
+      };
+      slideReadyRef.current = finish;
+      setSlideIndex(index);
+      setTimeout(finish, 1500); // страховка, если onLoad не придёт
+    });
+  }
+
+  async function handleGenerate() {
+    if (!project || !username) return;
+    if (!VideoEncoder) {
+      Alert.alert(
+        'Development build needed',
+        'Expo Go cannot encode video. Install the filly development build to generate the final video.'
+      );
+      return;
+    }
+    const allReal = project.slots.every((slot) =>
+      project.participants.every((p) => slot.takes[p]?.uri)
+    );
+    if (!allReal) {
+      Alert.alert(
+        'No photos to use',
+        'This project contains demo items without real photo files, so a video cannot be generated.'
+      );
+      return;
+    }
+
+    setGenerating(true);
+    try {
+      // 1. Собираем кадры: раскладка каждой отсечки → картинка 1080×1920.
+      const frames: string[] = [];
+      for (let i = 0; i < project.slots.length; i++) {
+        setProgress(`Frame ${i + 1} of ${project.slots.length}…`);
+        await renderSlide(i);
+        const frame = await captureRef(slideRef, {
+          format: 'jpg',
+          quality: 0.9,
+          width: VIDEO_W,
+          height: VIDEO_H,
+          result: 'tmpfile',
+        });
+        frames.push(frame);
+      }
+      setSlideIndex(null);
+
+      // 2. Склеиваем в mp4 без звука, по 2 секунды на кадр.
+      setProgress('Encoding video…');
+      const tmpOut = new File(Paths.cache, `filly-${project.id}-${Date.now()}.mp4`);
+      const resultPath = await VideoEncoder.encode(frames, 2, VIDEO_W, VIDEO_H, tmpOut.uri);
+      const encodedUri = resultPath.startsWith('file://')
+        ? resultPath
+        : `file://${resultPath}`;
+
+      // 3. Переносим ролик и постер (первый кадр) в постоянную папку
+      //    и записываем в проект — отметку «Final video» увидят все участники.
+      const videoDest = new File(Paths.document, `filly-${project.id}-final.mp4`);
+      const posterDest = new File(Paths.document, `filly-${project.id}-poster.jpg`);
+      for (const old of [videoDest, posterDest]) {
+        try {
+          old.delete();
+        } catch {
+          // файла ещё не было
+        }
+      }
+      await new File(encodedUri).copy(videoDest);
+      const posterSrc = frames[0].startsWith('file://')
+        ? frames[0]
+        : `file://${frames[0]}`;
+      await new File(posterSrc).copy(posterDest);
+
+      const updated = await setFinalVideo(username, project.id, {
+        uri: videoDest.uri,
+        poster: posterDest.uri,
+        by: username,
+        createdAt: new Date().toISOString(),
+      });
+      if (updated) applyProject(updated);
+
+      // 4. Сразу показываем готовое видео (там же кнопка «поделиться»).
+      router.push({
+        pathname: '/final-video',
+        params: { uri: videoDest.uri, name: project.name },
+      });
+    } catch (e) {
+      Alert.alert(
+        'Could not generate video',
+        e instanceof Error ? e.message : 'Please try again.'
+      );
+    } finally {
+      setGenerating(false);
+      setSlideIndex(null);
+      setProgress('');
+    }
+  }
+
+  function handleDelete() {
+    if (!username || !project) return;
+    Alert.alert(
+      'Delete project',
+      `Delete “${project.name}” for all participants? Photos will be removed too.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            await cancelProjectReminders(project.id);
+            await deleteProject(username, project.id);
+            router.replace('/projects');
+          },
+        },
+      ]
+    );
+  }
+
+  if (!project) {
+    return (
+      <SafeAreaView style={styles.safe} edges={['top']}>
+        <AppHeader username={username} />
+      </SafeAreaView>
+    );
+  }
+
+  const ready = isReady(project);
+
+  return (
+    <SafeAreaView style={styles.safe} edges={['top']}>
+      <AppHeader username={username} />
+      <ScrollView contentContainerStyle={styles.content}>
+        <Pressable
+          onPress={() => router.back()}
+          hitSlop={8}
+          style={styles.backRow}
+        >
+          <Ionicons name="chevron-back" size={18} color={palette.blue500} />
+          <Text style={styles.backText}>Your projects</Text>
+        </Pressable>
+
+        <View style={styles.titleRow}>
+          <Text style={styles.title}>{project.name}</Text>
+          {username === project.owner && (
+            <Pressable
+              onPress={handleDelete}
+              hitSlop={10}
+              style={({ pressed }) => [styles.deleteButton, pressed && { opacity: 0.6 }]}
+              accessibilityRole="button"
+              accessibilityLabel="Delete project"
+            >
+              <Ionicons name="trash-outline" size={22} color={colors.textMuted} />
+            </Pressable>
+          )}
+        </View>
+
+        <View style={styles.membersRow}>
+          <View style={styles.avatarsRow}>
+            {project.participants.map((p, i) => (
+              <View
+                key={p}
+                style={[
+                  styles.memberAvatar,
+                  { backgroundColor: avatarBg[i % avatarBg.length] },
+                  i > 0 && { marginLeft: -8 },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.memberLetter,
+                    { color: avatarFg[i % avatarFg.length] },
+                  ]}
+                >
+                  {p[0].toUpperCase()}
+                </Text>
+              </View>
+            ))}
+          </View>
+          <View style={styles.memberNamesWrap}>
+            {project.participants.map((p, i) => (
+              <View key={p} style={styles.memberNameItem}>
+                <Text style={styles.memberName}>{p}</Text>
+                {p === project.owner && (
+                  <View style={styles.ownerBadge}>
+                    <Text style={styles.ownerBadgeText}>owner</Text>
+                  </View>
+                )}
+                {i < project.participants.length - 1 && (
+                  <Text style={styles.memberName}>,</Text>
+                )}
+              </View>
+            ))}
+          </View>
+        </View>
+
+        {!ready && banner !== '' && (
+          <View style={styles.banner}>
+            <Ionicons name="notifications-outline" size={18} color={palette.ochre500} />
+            <Text style={styles.bannerText}>{banner}</Text>
+          </View>
+        )}
+
+        <View style={styles.timeline}>
+          {project.slots.map((slot, i) => {
+            const state = states[i] ?? 'future';
+            return (
+              <View key={slot.label} style={styles.slotRow}>
+                <View style={styles.railColumn}>
+                  <View
+                    style={[
+                      styles.dot,
+                      state === 'done' && { backgroundColor: palette.blue500 },
+                      state === 'open' && { backgroundColor: palette.ochre300 },
+                      state === 'future' && { backgroundColor: palette.grey200 },
+                    ]}
+                  >
+                    {state === 'done' && (
+                      <Ionicons name="checkmark" size={13} color="#fff" />
+                    )}
+                  </View>
+                  {(i < project.slots.length - 1 || !!project.finalVideo) && (
+                    <View style={styles.rail} />
+                  )}
+                </View>
+
+                <View style={styles.slotBody}>
+                  <Text style={styles.slotLabel}>{slot.label}</Text>
+                  <View style={styles.tilesRow}>
+                    {project.participants.map((p, pi) => {
+                      const take = slot.takes[p];
+                      const mine = p === username;
+                      return (
+                        <View key={p} style={styles.tileWrap}>
+                          {take?.uri && mine && username ? (
+                            // Своё фото можно заменить: по нажатию открывается
+                            // фотоплёнка (специально без камеры).
+                            <Pressable
+                              onPress={() => pickFromLibrary(project, username, i)}
+                              style={({ pressed }) => [pressed && { opacity: 0.7 }]}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Replace photo for ${slot.label}`}
+                            >
+                              <Image
+                                source={{ uri: take.uri }}
+                                style={styles.tile}
+                                contentFit="cover"
+                              />
+                            </Pressable>
+                          ) : take?.uri ? (
+                            <Image
+                              source={{ uri: take.uri }}
+                              style={styles.tile}
+                              contentFit="cover"
+                              accessibilityLabel={`Photo by ${p} for ${slot.label}`}
+                            />
+                          ) : take ? (
+                            <View
+                              style={[
+                                styles.tile,
+                                {
+                                  backgroundColor:
+                                    tileColors[(i + pi) % tileColors.length],
+                                },
+                              ]}
+                            >
+                              <Ionicons
+                                name={
+                                  take.type === 'video'
+                                    ? 'videocam-outline'
+                                    : 'image-outline'
+                                }
+                                size={24}
+                                color="#fff"
+                              />
+                            </View>
+                          ) : mine && state === 'open' && username ? (
+                            <Pressable
+                              style={({ pressed }) => [
+                                styles.tile,
+                                styles.tileAdd,
+                                pressed && { opacity: 0.6 },
+                              ]}
+                              onPress={() => addPhoto(project, username, i)}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Add photo for ${slot.label}`}
+                            >
+                              <Text style={styles.tileAddPlus}>+</Text>
+                            </Pressable>
+                          ) : (
+                            <View style={[styles.tile, styles.tileEmpty]} />
+                          )}
+                          <Text style={styles.tileName} numberOfLines={1}>
+                            {p}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              </View>
+            );
+          })}
+
+          {project.finalVideo && (
+            <View style={styles.slotRow}>
+              <View style={styles.railColumn}>
+                <View style={[styles.dot, { backgroundColor: palette.blue500 }]}>
+                  <Ionicons name="play" size={11} color="#fff" />
+                </View>
+              </View>
+              <View style={styles.slotBody}>
+                <Text style={styles.slotLabel}>Final video</Text>
+                <Pressable
+                  onPress={() =>
+                    router.push({
+                      pathname: '/final-video',
+                      params: {
+                        uri: project.finalVideo!.uri,
+                        name: project.name,
+                      },
+                    })
+                  }
+                  style={({ pressed }) => [
+                    styles.videoPreview,
+                    pressed && { opacity: 0.8 },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Watch final video"
+                >
+                  <Image
+                    source={{ uri: project.finalVideo.poster }}
+                    style={styles.videoPoster}
+                    contentFit="cover"
+                  />
+                  <View style={styles.playOverlay}>
+                    <View style={styles.playCircle}>
+                      <Ionicons
+                        name="play"
+                        size={22}
+                        color="#fff"
+                        style={{ marginLeft: 2 }}
+                      />
+                    </View>
+                  </View>
+                </Pressable>
+              </View>
+            </View>
+          )}
+        </View>
+
+        <PrimaryButton
+          title={
+            generating
+              ? progress || 'Generating…'
+              : project.finalVideo
+                ? 'Regenerate final video'
+                : 'Generate final video'
+          }
+          enabled={ready && !generating}
+          onPress={handleGenerate}
+        />
+      </ScrollView>
+
+      {slideIndex !== null && (
+        <View style={styles.captureHost} pointerEvents="none">
+          <View ref={slideRef} collapsable={false}>
+            <VideoSlide
+              key={slideIndex}
+              label={project.slots[slideIndex].label}
+              photos={project.participants.map(
+                (p) => project.slots[slideIndex].takes[p]?.uri ?? null
+              )}
+              onReady={() => slideReadyRef.current?.()}
+            />
+          </View>
+        </View>
+      )}
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: {
+    flex: 1,
+    backgroundColor: colors.background,
+  },
+  content: {
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: 40,
+  },
+  backRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+  },
+  backText: {
+    fontSize: 15,
+    color: palette.blue500,
+    fontWeight: '500',
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 10,
+  },
+  title: {
+    flex: 1,
+    fontSize: 30,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  deleteButton: {
+    padding: 6,
+  },
+  membersRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 12,
+    gap: 10,
+  },
+  avatarsRow: {
+    flexDirection: 'row',
+  },
+  memberAvatar: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: colors.background,
+  },
+  memberLetter: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  memberNamesWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: 6,
+    rowGap: 4,
+  },
+  memberNameItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  memberName: {
+    fontSize: 14,
+    color: colors.text,
+  },
+  ownerBadge: {
+    backgroundColor: '#DDEDFB',
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  ownerBadgeText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: palette.blue500,
+  },
+  banner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 16,
+    backgroundColor: '#F9EDD8',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  bannerText: {
+    fontSize: 14,
+    color: palette.ochre500,
+    fontWeight: '500',
+  },
+  timeline: {
+    marginTop: 24,
+  },
+  slotRow: {
+    flexDirection: 'row',
+  },
+  railColumn: {
+    width: 24,
+    alignItems: 'center',
+  },
+  dot: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rail: {
+    flex: 1,
+    width: 2,
+    backgroundColor: palette.grey200,
+    marginVertical: 2,
+  },
+  slotBody: {
+    flex: 1,
+    paddingLeft: 12,
+    paddingBottom: 22,
+  },
+  slotLabel: {
+    fontSize: 17,
+    fontWeight: '600',
+    color: colors.text,
+    marginBottom: 10,
+  },
+  tilesRow: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  tileWrap: {
+    alignItems: 'center',
+    width: 64,
+  },
+  tile: {
+    width: 64,
+    height: 64,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tileAdd: {
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: palette.blue500,
+  },
+  tileAddPlus: {
+    fontSize: 26,
+    color: palette.blue500,
+    fontWeight: '300',
+  },
+  tileEmpty: {
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: palette.grey200,
+  },
+  tileName: {
+    marginTop: 6,
+    fontSize: 12,
+    color: colors.textMuted,
+    maxWidth: 64,
+  },
+  // Превью финального ролика — вертикальное 9:16, как само видео.
+  videoPreview: {
+    width: 120,
+    height: 213,
+    borderRadius: 14,
+    overflow: 'hidden',
+    backgroundColor: '#000',
+  },
+  videoPoster: {
+    width: '100%',
+    height: '100%',
+  },
+  playOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  playCircle: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Кадр для view-shot рендерится за пределами экрана.
+  captureHost: {
+    position: 'absolute',
+    top: 0,
+    left: -1200,
+  },
+});

@@ -31,12 +31,18 @@ yarn-error.*
 *.pem
 
 # local env files
-.env*.local
+.env
+.env.*
+!.env.example
 
 # typescript
 *.tsbuildinfo
 
-example
+# local tool settings
+.claude/settings.local.json
+
+# local dev artifacts
+expo-qr.png
 
 # generated native folders
 /ios

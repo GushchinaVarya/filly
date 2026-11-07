@@ -8,9 +8,12 @@
     "scheme": "filly",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon"
+      "icon": "./assets/expo.icon",
+      "bundleIdentifier": "com.varvarasologub.filly",
+      "appleTeamId": "72NPN3876B"
     },
     "android": {
+      "package": "com.varvarasologub.filly",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -32,7 +35,18 @@
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 76
         }
-      ]
+      ],
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Allow filly to use the camera to take photos for your shared projects.",
+          "microphonePermission": false
+        }
+      ],
+      "expo-sharing",
+      "./plugins/remove-push-entitlement",
+      "expo-video"
     ],
     "experiments": {
       "typedRoutes": true,
