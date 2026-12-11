@@ -1,6 +1,8 @@
 import { Image } from 'expo-image';
-import { useRef } from 'react';
+import { ReactNode, useRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
+
+import { Logo } from './logo';
 
 // Кадр итогового видео my day your day (вертикальный 9:16).
 // Рендерится в логическом размере 360×640 и снимается view-shot'ом в 1080×1920.
@@ -31,7 +33,14 @@ function Photo({ uri, style, onLoad }: PhotoProps) {
 function Pill({ label }: { label: string }) {
   return (
     <View style={styles.pill}>
-      <Text style={styles.pillText}>{label}</Text>
+      <Text
+        style={styles.pillText}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.5}
+      >
+        {label}
+      </Text>
     </View>
   );
 }
@@ -59,35 +68,34 @@ export function VideoSlide({
     if (loaded.current >= expected) onReady();
   };
 
-  const time = label.padStart(5, '0'); // «9:00» → «09:00»
+  // Время дня выравниваем до «09:00»; подписи countdown идут как есть
+  // («5 days before», подпись события).
+  const time = /^\d{1,2}:\d{2}$/.test(label) ? label.padStart(5, '0') : label;
   const n = photos.length;
 
+  let body: ReactNode;
   if (n === 1) {
-    return (
-      <View style={styles.slide}>
+    body = (
+      <>
         <Photo uri={photos[0]} style={StyleSheet.absoluteFill} onLoad={handleLoad} />
         <View style={styles.bottomCenter}>
           <Pill label={time} />
         </View>
-      </View>
+      </>
     );
-  }
-
-  if (n === 2) {
-    return (
-      <View style={styles.slide}>
+  } else if (n === 2) {
+    body = (
+      <>
         <Photo uri={photos[0]} style={styles.half} onLoad={handleLoad} />
         <Photo uri={photos[1]} style={styles.half} onLoad={handleLoad} />
         <View style={styles.centerOverlay}>
           <Pill label={time} />
         </View>
-      </View>
+      </>
     );
-  }
-
-  if (n === 3) {
-    return (
-      <View style={styles.slide}>
+  } else if (n === 3) {
+    body = (
+      <>
         <View style={styles.row}>
           <Photo uri={photos[0]} style={styles.quarter} onLoad={handleLoad} />
           <View style={[styles.quarter, styles.blank, styles.centerContent]}>
@@ -98,22 +106,31 @@ export function VideoSlide({
           <Photo uri={photos[1]} style={styles.quarter} onLoad={handleLoad} />
           <Photo uri={photos[2]} style={styles.quarter} onLoad={handleLoad} />
         </View>
-      </View>
+      </>
+    );
+  } else {
+    body = (
+      <>
+        <View style={styles.row}>
+          <Photo uri={photos[1]} style={styles.quarter} onLoad={handleLoad} />
+          <Photo uri={photos[0]} style={styles.quarter} onLoad={handleLoad} />
+        </View>
+        <View style={styles.row}>
+          <Photo uri={photos[3]} style={styles.quarter} onLoad={handleLoad} />
+          <Photo uri={photos[2]} style={styles.quarter} onLoad={handleLoad} />
+        </View>
+        <View style={styles.centerOverlay}>
+          <Pill label={time} />
+        </View>
+      </>
     );
   }
 
   return (
     <View style={styles.slide}>
-      <View style={styles.row}>
-        <Photo uri={photos[1]} style={styles.quarter} onLoad={handleLoad} />
-        <Photo uri={photos[0]} style={styles.quarter} onLoad={handleLoad} />
-      </View>
-      <View style={styles.row}>
-        <Photo uri={photos[3]} style={styles.quarter} onLoad={handleLoad} />
-        <Photo uri={photos[2]} style={styles.quarter} onLoad={handleLoad} />
-      </View>
-      <View style={styles.centerOverlay}>
-        <Pill label={time} />
+      {body}
+      <View style={styles.watermark}>
+        <Logo scale={0.4} />
       </View>
     </View>
   );
@@ -166,11 +183,22 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     paddingHorizontal: 22,
     paddingVertical: 13,
+    maxWidth: '90%', // длинные подписи countdown ужимаются по ширине
   },
   pillText: {
     fontSize: 32,
     fontWeight: '600',
     color: '#000',
     letterSpacing: 1,
+  },
+  // Маленький логотип filly в правом верхнем углу кадра.
+  watermark: {
+    position: 'absolute',
+    top: 14,
+    right: 14,
+    backgroundColor: 'rgba(255,255,255,0.92)',
+    borderRadius: 10,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
   },
 });

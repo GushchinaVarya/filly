@@ -1,38 +1,15 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as SecureStore from 'expo-secure-store';
 
-// ВРЕМЕННАЯ реализация: пользователи хранятся локально на телефоне.
-// Когда подключим сервер (Supabase), этот модуль заменится на сетевые
-// запросы, а экраны останутся без изменений. Сброс пароля сейчас тоже
-// имитация: письмо не отправляется, новый пароль задаётся прямо в приложении.
+import { supabase } from '@/lib/supabase';
 
-const USERS_KEY = 'filly_users';
-const SESSION_KEY = 'filly_session';
+// Авторизация через Supabase Auth. Профиль (username) создаётся на сервере
+// триггером при регистрации. Интерфейс модуля сохранён — экраны не меняются.
 
-type StoredUser = { password: string; email: string };
-type Users = Record<string, StoredUser>; // username -> данные
+// «Remember me»: сессию Supabase храним всегда, но без этого флага при
+// холодном старте выходим из аккаунта — как вела себя локальная версия.
+const REMEMBER_KEY = 'filly_remember';
 
-let currentUser: string | null = null;
-
-async function getUsers(): Promise<Users> {
-  try {
-    const raw = await AsyncStorage.getItem(USERS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, string | StoredUser>;
-    // Старый формат хранил username -> password строкой; переводим в новый.
-    const users: Users = {};
-    for (const [name, value] of Object.entries(parsed)) {
-      users[name] = typeof value === 'string' ? { password: value, email: '' } : value;
-    }
-    return users;
-  } catch {
-    return {};
-  }
-}
-
-async function saveUsers(users: Users): Promise<void> {
-  await AsyncStorage.setItem(USERS_KEY, JSON.stringify(users));
-}
+let currentUsername: string | null = null;
 
 export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
@@ -51,48 +28,127 @@ export async function signUp(
   const mail = email.trim().toLowerCase();
   if (!isValidEmail(mail)) return { ok: false, error: 'Enter a valid email address' };
   if (!name) return { ok: false, error: 'Username cannot be empty' };
-  const users = await getUsers();
-  const nameTaken = Object.keys(users).some((u) => u.toLowerCase() === name.toLowerCase());
-  if (nameTaken) return { ok: false, error: 'This username is already taken' };
-  const emailTaken = Object.values(users).some((u) => u.email === mail);
-  if (emailTaken) return { ok: false, error: 'An account with this email already exists' };
-  users[name] = { password, email: mail };
-  await saveUsers(users);
-  currentUser = name;
-  return { ok: true, username: name };
+
+  try {
+    const { data: taken, error: rpcError } = await supabase.rpc('username_taken', {
+      name_input: name,
+    });
+    if (rpcError) return { ok: false, error: `Server error: ${rpcError.message}` };
+    if (taken) return { ok: false, error: 'This username is already taken' };
+
+    const { data, error } = await supabase.auth.signUp({
+      email: mail,
+      password,
+      options: { data: { username: name } },
+    });
+    if (error) {
+      if (/already registered/i.test(error.message)) {
+        return { ok: false, error: 'An account with this email already exists' };
+      }
+      return { ok: false, error: error.message };
+    }
+    if (!data.session) {
+      // Включено подтверждение почты — в проекте Filly оно должно быть
+      // выключено, но на всякий случай подсказываем, что делать.
+      return {
+        ok: false,
+        error: 'Check your inbox to confirm your email, then log in.',
+      };
+    }
+    currentUsername = name;
+    return { ok: true, username: name };
+  } catch {
+    return { ok: false, error: 'Network error. Please try again.' };
+  }
 }
 
 // Войти можно по username или по email — что введено, то и ищем.
+// «Wrong username or password» возвращаем только когда это действительно так;
+// ошибки сервера и конфигурации показываем как есть, чтобы их было видно.
 export async function logIn(login: string, password: string): Promise<AuthResult> {
-  const query = login.trim().toLowerCase();
-  const users = await getUsers();
-  const match = Object.entries(users).find(
-    ([u, data]) => u.toLowerCase() === query || data.email === query
-  );
-  if (!match || match[1].password !== password) {
-    return { ok: false, error: 'Wrong username or password' };
+  const query = login.trim();
+  try {
+    const { data: email, error: rpcError } = await supabase.rpc('email_for_login', {
+      login_input: query,
+    });
+    if (rpcError) return { ok: false, error: `Server error: ${rpcError.message}` };
+    if (!email) return { ok: false, error: 'Wrong username or password' };
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email,
+      password,
+    });
+    if (error) {
+      if (error.code === 'invalid_credentials') {
+        return { ok: false, error: 'Wrong username or password' };
+      }
+      if (error.code === 'email_not_confirmed') {
+        return { ok: false, error: 'Confirm your email first — check your inbox.' };
+      }
+      return { ok: false, error: error.message };
+    }
+    if (!data.user) return { ok: false, error: 'Wrong username or password' };
+
+    const { data: profile, error: profileError } = await supabase
+      .from('profiles')
+      .select('username')
+      .eq('id', data.user.id)
+      .single();
+    if (profileError || !profile) {
+      return {
+        ok: false,
+        error: `Couldn't load your profile: ${profileError?.message ?? 'profile not found'}`,
+      };
+    }
+
+    currentUsername = profile.username;
+    return { ok: true, username: profile.username };
+  } catch {
+    return { ok: false, error: 'Network error. Please try again.' };
   }
-  currentUser = match[0];
-  return { ok: true, username: match[0] };
 }
 
 export async function emailExists(email: string): Promise<boolean> {
   const mail = email.trim().toLowerCase();
-  const users = await getUsers();
-  return Object.values(users).some((u) => u.email === mail);
+  const { data } = await supabase.rpc('email_exists', { mail_input: mail });
+  return !!data;
 }
 
-export async function resetPassword(
+// Шаг 1 сброса пароля: Supabase шлёт письмо с 6-значным кодом.
+// Метод намеренно не сообщает, существует ли такая почта.
+export async function requestPasswordReset(email: string): Promise<AuthResult> {
+  const mail = email.trim().toLowerCase();
+  try {
+    const { error } = await supabase.auth.resetPasswordForEmail(mail);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, username: '' };
+  } catch {
+    return { ok: false, error: 'Network error. Please try again.' };
+  }
+}
+
+// Шаг 2: проверяем код из письма и задаём новый пароль.
+export async function confirmPasswordReset(
   email: string,
+  code: string,
   newPassword: string
 ): Promise<AuthResult> {
   const mail = email.trim().toLowerCase();
-  const users = await getUsers();
-  const match = Object.entries(users).find(([, data]) => data.email === mail);
-  if (!match) return { ok: false, error: 'No account found with this email' };
-  users[match[0]].password = newPassword;
-  await saveUsers(users);
-  return { ok: true, username: match[0] };
+  try {
+    const { error: otpError } = await supabase.auth.verifyOtp({
+      email: mail,
+      token: code.trim(),
+      type: 'recovery',
+    });
+    if (otpError) {
+      return { ok: false, error: 'Wrong or expired code. Please try again.' };
+    }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, username: '' };
+  } catch {
+    return { ok: false, error: 'Network error. Please try again.' };
+  }
 }
 
 // Поиск по зарегистрированным пользователям (для добавления со-авторов).
@@ -100,43 +156,69 @@ export async function searchUsernames(
   query: string,
   exclude: string[]
 ): Promise<string[]> {
-  const q = query.trim().toLowerCase();
+  const q = query.trim();
   if (!q) return [];
-  const users = await getUsers();
+  const escaped = q.replace(/[%_\\]/g, '\\$&');
+  const { data } = await supabase
+    .from('profiles')
+    .select('username')
+    .ilike('username', `%${escaped}%`)
+    .limit(20);
+  if (!data) return [];
   const excluded = exclude.map((e) => e.toLowerCase());
-  return Object.keys(users)
-    .filter(
-      (u) => u.toLowerCase().includes(q) && !excluded.includes(u.toLowerCase())
-    )
+  return data
+    .map((row) => row.username as string)
+    .filter((u) => !excluded.includes(u.toLowerCase()))
     .slice(0, 6);
 }
 
 export async function getProfile(
   username: string
 ): Promise<{ username: string; email: string } | null> {
-  const users = await getUsers();
-  const entry = Object.entries(users).find(
-    ([u]) => u.toLowerCase() === username.toLowerCase()
-  );
-  return entry ? { username: entry[0], email: entry[1].email } : null;
+  const { data } = await supabase
+    .from('profiles')
+    .select('username, email')
+    .eq('username', username)
+    .maybeSingle();
+  return data ?? null;
 }
 
-export async function saveSession(username: string): Promise<void> {
-  await SecureStore.setItemAsync(SESSION_KEY, username);
+export async function saveSession(_username: string): Promise<void> {
+  await AsyncStorage.setItem(REMEMBER_KEY, '1');
 }
 
 export async function getSession(): Promise<string | null> {
-  if (currentUser) return currentUser;
+  if (currentUsername) return currentUsername;
   try {
-    const stored = await SecureStore.getItemAsync(SESSION_KEY);
-    if (stored) currentUser = stored;
-    return stored;
+    const { data } = await supabase.auth.getSession();
+    if (!data.session) return null;
+    // Сессия пережила перезапуск, но «Remember me» не включали — выходим.
+    const remember = await AsyncStorage.getItem(REMEMBER_KEY);
+    if (!remember) {
+      await supabase.auth.signOut();
+      return null;
+    }
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('username')
+      .eq('id', data.session.user.id)
+      .single();
+    if (!profile) return null;
+    currentUsername = profile.username;
+    return currentUsername;
   } catch {
     return null;
   }
 }
 
+// id текущего пользователя в Supabase (для модуля проектов).
+export async function getUserId(): Promise<string | null> {
+  const { data } = await supabase.auth.getSession();
+  return data.session?.user.id ?? null;
+}
+
 export async function logOut(): Promise<void> {
-  currentUser = null;
-  await SecureStore.deleteItemAsync(SESSION_KEY);
+  currentUsername = null;
+  await AsyncStorage.removeItem(REMEMBER_KEY);
+  await supabase.auth.signOut();
 }

@@ -126,8 +126,8 @@ export async function syncProjectReminders(
         .map((n) => Notifications.cancelScheduledNotificationAsync(n.identifier))
     );
 
-    if (project.type !== 'myday') return; // countdown добавим позже
-
+    // Работает и для my day, и для countdown: slotDateTime знает момент
+    // каждой отсечки (у старых countdown-демо без события он null).
     const now = new Date();
     for (let i = 0; i < project.slots.length; i++) {
       const slot = project.slots[i];

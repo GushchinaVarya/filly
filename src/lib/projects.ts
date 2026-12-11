@@ -1,14 +1,16 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { File, Paths } from 'expo-file-system';
+import { File } from 'expo-file-system';
 
-// ВРЕМЕННАЯ реализация: проекты хранятся локально. Друзья, приглашения и
-// настоящая синхронизация появятся с сервером.
+import { getUserId } from '@/lib/auth';
+import { mediaUrl, supabase } from '@/lib/supabase';
+
+// Проекты хранятся в Supabase: участники видят общий проект с любых
+// телефонов, снимки и финальное видео лежат в облачном хранилище.
 
 export type ProjectType = 'myday' | 'countdown';
 
 export type Take = {
   type: 'photo' | 'video';
-  uri?: string; // локальный путь к снимку; у демо-снимков его нет
+  uri?: string; // ссылка на снимок в хранилище
 };
 
 export type Slot = {
@@ -18,7 +20,7 @@ export type Slot = {
 
 // Готовый финальный ролик проекта: виден всем участникам в таймлайне.
 export type FinalVideo = {
-  uri: string; // mp4 в постоянной папке приложения
+  uri: string; // mp4 (при генерации — локальный файл, после — ссылка)
   poster: string; // jpg первого кадра для превью
   by: string; // кто сгенерировал
   createdAt: string; // ISO-время генерации
@@ -33,6 +35,8 @@ export type Project = {
   date?: string; // день съёмки «YYYY-MM-DD»; нет — считается сегодняшним
   slots: Slot[];
   countdownLabel?: string; // для countdown: «in 2 days»
+  eventAt?: string; // countdown: ISO-момент события
+  slotOffsets?: number[]; // countdown: минуты отсечек от события (до — минус)
   finalVideo?: FinalVideo;
 };
 
@@ -42,9 +46,6 @@ export type Invite = {
   projectName: string;
   from: string; // username владельца
 };
-
-const key = (username: string) => `filly_projects_${username.toLowerCase()}`;
-const inviteKey = (username: string) => `filly_invites_${username.toLowerCase()}`;
 
 const MONTHS_SHORT = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -63,11 +64,17 @@ export function formatDay(iso: string): string {
   return `${MONTHS_SHORT[m - 1]} ${d}`;
 }
 
-// Момент отсечки с учётом дня съёмки проекта; null для countdown.
+// Момент отсечки: для my day — час дня съёмки, для countdown — событие
+// плюс смещение отсечки. null, если момент вычислить нельзя.
 export function slotDateTime(project: Project, slotIndex: number): Date | null {
-  if (project.type !== 'myday') return null;
   const slot = project.slots[slotIndex];
   if (!slot) return null;
+  if (project.type === 'countdown') {
+    if (!project.eventAt || !project.slotOffsets) return null;
+    const offset = project.slotOffsets[slotIndex];
+    if (offset === undefined) return null;
+    return new Date(new Date(project.eventAt).getTime() + offset * 60000);
+  }
   const hour = parseInt(slot.label, 10);
   if (Number.isNaN(hour)) return null;
   const iso = project.date ?? toISODate(new Date());
@@ -75,109 +82,190 @@ export function slotDateTime(project: Project, slotIndex: number): Date | null {
   return new Date(y, m - 1, d, hour, 0, 0, 0);
 }
 
-function hourLabels(from: number, count: number): string[] {
-  return Array.from({ length: count }, (_, i) => `${from + i}:00`);
+// Есть ли у отсечек проекта реальные моменты времени (напоминания, open/future
+// по часам). Старые countdown-проекты без события живут по порядку отсечек.
+function hasTimedSlots(project: Project): boolean {
+  if (project.type === 'myday') return true;
+  return Boolean(project.eventAt && project.slotOffsets);
 }
 
-// Демо-проекты, которые видит пользователь при первом входе.
-function demoProjects(username: string): Project[] {
-  const take = (i: number): Record<string, Take> => ({
-    [username]: { type: i % 3 === 1 ? 'video' : 'photo' },
-  });
-  return [
-    {
-      id: 'summer-trip',
-      name: 'Summer trip',
-      type: 'myday',
-      owner: username,
-      participants: [username],
-      slots: hourLabels(9, 12).map((label, i) => ({
-        label,
-        takes: i < 9 ? take(i) : {},
-      })),
-    },
-    {
-      id: 'anyas-wedding',
-      name: "Anya's wedding",
-      type: 'countdown',
-      owner: username,
-      participants: [username],
-      countdownLabel: 'in 2 days',
-      slots: [
-        '5 days before',
-        '3 days before',
-        '1 day before',
-        '2 hours before',
-        '1 hour before',
-        '30 min before',
-        'after',
-      ].map((label, i) => ({
-        label,
-        takes: i < 2 ? { [username]: { type: 'photo' } } : {},
-      })),
-    },
-    {
-      id: 'study-day',
-      name: 'Study day',
-      type: 'myday',
-      owner: username,
-      participants: [username],
-      slots: hourLabels(8, 6).map((label, i) => ({ label, takes: take(i) })),
-    },
-  ];
-}
+// ---------------------------------------------------------------------------
+// Чтение проектов с сервера
+// ---------------------------------------------------------------------------
 
-// Старый формат слота: одно фото на отсечку, без привязки к участнику.
-type LegacySlot = { label: string; media: 'photo' | 'video' | null; uri?: string };
+type MemberRow = {
+  user_id: string;
+  position: number;
+  profiles: { username: string } | null;
+};
 
-function migrateProject(project: Project & { slots: (Slot | LegacySlot)[] }): boolean {
-  let changed = false;
-  if (!project.owner) {
-    project.owner = project.participants[0];
-    changed = true;
-  }
-  project.slots = project.slots.map((slot) => {
-    if ('takes' in slot) return slot;
-    changed = true;
-    const legacy = slot as LegacySlot;
-    const takes: Record<string, Take> = legacy.media
-      ? { [project.participants[0]]: { type: legacy.media, uri: legacy.uri } }
-      : {};
-    return { label: legacy.label, takes };
-  });
+type TakeRow = {
+  slot_index: number;
+  user_id: string;
+  type: 'photo' | 'video';
+  storage_path: string | null;
+};
 
-  // iOS перемещает песочницу приложения при каждом обновлении/переустановке,
-  // поэтому сохранённые абсолютные file://-пути протухают. Все наши файлы
-  // лежат в папке документов — чиним путь по имени файла.
-  try {
-    const base = Paths.document.uri;
-    const docBase = base.endsWith('/') ? base : `${base}/`;
-    const reanchor = (uri: string): string => {
-      const name = uri.split('/').pop();
-      if (!name) return uri;
-      const fixed = `${docBase}${name}`;
-      if (fixed !== uri) changed = true;
-      return fixed;
+type StoredFinalVideo = {
+  path: string;
+  posterPath: string;
+  by: string;
+  createdAt: string;
+};
+
+type ProjectRow = {
+  id: string;
+  name: string;
+  type: ProjectType;
+  date: string | null;
+  countdown_label: string | null;
+  event_at: string | null;
+  slot_labels: string[];
+  slot_offsets: number[] | null;
+  final_video: StoredFinalVideo | null;
+  owner: { username: string } | null;
+  project_members: MemberRow[];
+  takes: TakeRow[];
+};
+
+const PROJECT_SELECT = `
+  id, name, type, date, countdown_label, event_at, slot_labels, slot_offsets,
+  final_video,
+  owner:profiles!projects_owner_id_fkey (username),
+  project_members (user_id, position, profiles (username)),
+  takes (slot_index, user_id, type, storage_path)
+`;
+
+function rowToProject(row: ProjectRow): Project {
+  const members = [...row.project_members].sort((a, b) => a.position - b.position);
+  const idToName = new Map(
+    members.map((m) => [m.user_id, m.profiles?.username ?? ''])
+  );
+  const participants = members
+    .map((m) => m.profiles?.username ?? '')
+    .filter(Boolean);
+
+  const slots: Slot[] = row.slot_labels.map((label) => ({ label, takes: {} }));
+  for (const take of row.takes) {
+    const username = idToName.get(take.user_id);
+    const slot = slots[take.slot_index];
+    if (!username || !slot) continue;
+    slot.takes[username] = {
+      type: take.type,
+      uri: take.storage_path ? mediaUrl(take.storage_path) : undefined,
     };
-    for (const slot of project.slots as Slot[]) {
-      for (const take of Object.values(slot.takes)) {
-        if (take.uri) take.uri = reanchor(take.uri);
-      }
-    }
-    if (project.finalVideo) {
-      project.finalVideo.uri = reanchor(project.finalVideo.uri);
-      project.finalVideo.poster = reanchor(project.finalVideo.poster);
-    }
-  } catch {
-    // Paths недоступен (например, веб) — оставляем как есть
   }
 
-  return changed;
+  const fv = row.final_video;
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    owner: row.owner?.username ?? participants[0] ?? '',
+    participants,
+    date: row.date ?? undefined,
+    slots,
+    countdownLabel: row.countdown_label ?? undefined,
+    eventAt: row.event_at ?? undefined,
+    slotOffsets: row.slot_offsets ?? undefined,
+    finalVideo: fv
+      ? {
+          uri: mediaUrl(fv.path),
+          poster: mediaUrl(fv.posterPath),
+          by: fv.by,
+          createdAt: fv.createdAt,
+        }
+      : undefined,
+  };
+}
+
+export async function getProjects(_username: string): Promise<Project[]> {
+  const { data, error } = await supabase
+    .from('projects')
+    .select(PROJECT_SELECT)
+    .order('created_at', { ascending: false });
+  if (error || !data) return [];
+  return (data as unknown as ProjectRow[]).map(rowToProject);
+}
+
+export async function getProject(
+  _username: string,
+  id: string
+): Promise<Project | null> {
+  const { data, error } = await supabase
+    .from('projects')
+    .select(PROJECT_SELECT)
+    .eq('id', id)
+    .maybeSingle();
+  if (error || !data) return null;
+  return rowToProject(data as unknown as ProjectRow);
+}
+
+// ---------------------------------------------------------------------------
+// Создание и изменение
+// ---------------------------------------------------------------------------
+
+// Общая часть создания проекта: запись проекта, участники, приглашения.
+// Со-авторы видят проект со своих телефонов сразу и получают
+// приглашение-уведомление при следующем входе в приложение.
+async function insertProject(
+  opts: { owner: string; name: string; coCreators: string[] },
+  fields: Record<string, unknown>
+): Promise<Project> {
+  const userId = await getUserId();
+  if (!userId) throw new Error('Not signed in');
+
+  const { data: created, error } = await supabase
+    .from('projects')
+    .insert({ name: opts.name.trim(), owner_id: userId, ...fields })
+    .select('id')
+    .single();
+  if (error || !created) throw new Error('Could not create the project');
+
+  // username'ы со-авторов -> id профилей
+  let coProfiles: { id: string }[] = [];
+  if (opts.coCreators.length > 0) {
+    const { data: found } = await supabase
+      .from('profiles')
+      .select('id, username')
+      .in('username', opts.coCreators);
+    coProfiles = found ?? [];
+  }
+
+  const memberRows = [
+    { project_id: created.id, user_id: userId, position: 0 },
+    ...coProfiles.map((p, i) => ({
+      project_id: created.id,
+      user_id: p.id,
+      position: i + 1,
+    })),
+  ];
+  const { error: memberError } = await supabase
+    .from('project_members')
+    .insert(memberRows);
+  if (memberError) {
+    await supabase.from('projects').delete().eq('id', created.id);
+    throw new Error('Could not add participants');
+  }
+
+  if (coProfiles.length > 0) {
+    await supabase.from('invites').insert(
+      coProfiles.map((p) => ({
+        project_id: created.id,
+        to_user: p.id,
+        from_username: opts.owner,
+        project_name: opts.name.trim(),
+      }))
+    );
+  }
+
+  const project = await getProject(opts.owner, created.id);
+  if (!project) throw new Error('Could not load the project');
+  return project;
 }
 
 // Создаёт проект my day your day с почасовыми отсечками от startHour до
-// endHour включительно и записывает его всем участникам: со-авторы увидят
-// проект, когда войдут в свой аккаунт, и получат приглашение-уведомление.
+// endHour включительно.
 export async function createProject(opts: {
   owner: string;
   name: string;
@@ -186,179 +274,232 @@ export async function createProject(opts: {
   startHour: number;
   endHour: number;
 }): Promise<Project> {
-  const participants = [opts.owner, ...opts.coCreators];
-  const slots: Slot[] = [];
+  const labels: string[] = [];
   for (let h = opts.startHour; h <= opts.endHour; h++) {
-    slots.push({ label: `${h}:00`, takes: {} });
+    labels.push(`${h}:00`);
   }
-  const project: Project = {
-    id: `p-${Date.now()}`,
-    name: opts.name.trim(),
+  return insertProject(opts, {
     type: 'myday',
-    owner: opts.owner,
-    participants,
     date: opts.date,
-    slots,
-  };
-  for (const user of participants) {
-    const list = await getProjects(user);
-    list.unshift(project);
-    await AsyncStorage.setItem(key(user), JSON.stringify(list));
-  }
-  for (const user of opts.coCreators) {
-    await addInvite(user, {
-      projectId: project.id,
-      projectName: project.name,
-      from: opts.owner,
-    });
-  }
-  return project;
+    slot_labels: labels,
+  });
 }
 
-async function addInvite(username: string, invite: Invite): Promise<void> {
-  const raw = await AsyncStorage.getItem(inviteKey(username));
-  let list: Invite[] = [];
-  try {
-    if (raw) list = JSON.parse(raw) as Invite[];
-  } catch {
-    // повреждённые данные — начинаем заново
+// Отсечка countdown-проекта, выбранная в мастере: «5 days» до/после события.
+export type CountdownUnit = 'minutes' | 'hours' | 'days' | 'months';
+export type CountdownMark = { value: number; unit: CountdownUnit };
+
+export const MAX_COUNTDOWN_MARKS = 10; // отдельно до и после события
+
+const UNIT_SINGULAR: Record<CountdownUnit, string> = {
+  minutes: 'minute',
+  hours: 'hour',
+  days: 'day',
+  months: 'month',
+};
+
+// «5 days before», «1 hour after» — подписи отсечек в таймлайне и на видео.
+export function markLabel(
+  mark: CountdownMark,
+  direction: 'before' | 'after'
+): string {
+  const unit = mark.value === 1 ? UNIT_SINGULAR[mark.unit] : mark.unit;
+  return `${mark.value} ${unit} ${direction}`;
+}
+
+// Момент отсечки: месяцы считаются по календарю, остальное — точным сдвигом.
+function markDate(
+  event: Date,
+  mark: CountdownMark,
+  direction: 'before' | 'after'
+): Date {
+  const sign = direction === 'before' ? -1 : 1;
+  if (mark.unit === 'months') {
+    const d = new Date(event);
+    d.setMonth(d.getMonth() + sign * mark.value);
+    return d;
   }
-  list.push(invite);
-  await AsyncStorage.setItem(inviteKey(username), JSON.stringify(list));
+  const minutes =
+    mark.unit === 'minutes'
+      ? mark.value
+      : mark.unit === 'hours'
+        ? mark.value * 60
+        : mark.value * 1440;
+  return new Date(event.getTime() + sign * minutes * 60000);
+}
+
+// Создаёт countdown-проект: отсечки до события, кадр самого события с подписью
+// пользователя и отсечки после. Слоты хранятся по возрастанию времени, их
+// моменты — как смещения в минутах от события.
+export async function createCountdownProject(opts: {
+  owner: string;
+  name: string;
+  coCreators: string[];
+  eventAt: Date;
+  eventLabel: string;
+  before: CountdownMark[];
+  after: CountdownMark[];
+}): Promise<Project> {
+  type Entry = { label: string; offset: number };
+  const entries: Entry[] = [{ label: opts.eventLabel.trim(), offset: 0 }];
+  const add = (mark: CountdownMark, direction: 'before' | 'after') => {
+    const offset = Math.round(
+      (markDate(opts.eventAt, mark, direction).getTime() -
+        opts.eventAt.getTime()) /
+        60000
+    );
+    // Совпавшие моменты (например, «60 minutes» и «1 hour») не дублируем.
+    if (entries.some((e) => e.offset === offset)) return;
+    entries.push({ label: markLabel(mark, direction), offset });
+  };
+  opts.before.slice(0, MAX_COUNTDOWN_MARKS).forEach((m) => add(m, 'before'));
+  opts.after.slice(0, MAX_COUNTDOWN_MARKS).forEach((m) => add(m, 'after'));
+  entries.sort((a, b) => a.offset - b.offset);
+
+  return insertProject(opts, {
+    type: 'countdown',
+    event_at: opts.eventAt.toISOString(),
+    slot_labels: entries.map((e) => e.label),
+    slot_offsets: entries.map((e) => e.offset),
+  });
 }
 
 // Забирает (и очищает) недоставленные приглашения пользователя.
-export async function takeInvites(username: string): Promise<Invite[]> {
-  const raw = await AsyncStorage.getItem(inviteKey(username));
-  if (!raw) return [];
-  await AsyncStorage.removeItem(inviteKey(username));
+export async function takeInvites(_username: string): Promise<Invite[]> {
+  const { data } = await supabase
+    .from('invites')
+    .select('id, project_id, project_name, from_username');
+  if (!data || data.length === 0) return [];
+  await supabase
+    .from('invites')
+    .delete()
+    .in('id', data.map((i) => i.id));
+  return data.map((i) => ({
+    projectId: i.project_id,
+    projectName: i.project_name,
+    from: i.from_username,
+  }));
+}
+
+// Загружает локальный файл в хранилище и возвращает путь в бакете.
+async function uploadMedia(
+  localUri: string,
+  path: string,
+  contentType: string
+): Promise<void> {
+  const bytes = await new File(localUri).arrayBuffer();
+  // Без upsert: пути всегда уникальны (Date.now в имени), а повторная
+  // запись потребовала бы select/update-политик Storage сверх insert.
+  const { error } = await supabase.storage
+    .from('media')
+    .upload(path, bytes, { contentType });
+  if (error) throw new Error('Upload failed');
+}
+
+async function removeMedia(paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
   try {
-    return JSON.parse(raw) as Invite[];
+    await supabase.storage.from('media').remove(paths);
   } catch {
-    return [];
+    // старые файлы не критичны
   }
 }
 
-async function removeInvite(username: string, projectId: string): Promise<void> {
-  try {
-    const raw = await AsyncStorage.getItem(inviteKey(username));
-    if (!raw) return;
-    const rest = (JSON.parse(raw) as Invite[]).filter(
-      (i) => i.projectId !== projectId
-    );
-    if (rest.length > 0) {
-      await AsyncStorage.setItem(inviteKey(username), JSON.stringify(rest));
-    } else {
-      await AsyncStorage.removeItem(inviteKey(username));
-    }
-  } catch {
-    // приглашения не критичны
-  }
-}
-
-export async function getProjects(username: string): Promise<Project[]> {
-  try {
-    const raw = await AsyncStorage.getItem(key(username));
-    if (raw) {
-      const list = JSON.parse(raw) as Project[];
-      const migrated = list.map((p) => migrateProject(p)).some(Boolean);
-      if (migrated) await AsyncStorage.setItem(key(username), JSON.stringify(list));
-      return list;
-    }
-  } catch {
-    // повреждённые данные — пересоздаём демо
-  }
-  const demo = demoProjects(username);
-  await AsyncStorage.setItem(key(username), JSON.stringify(demo));
-  return demo;
-}
-
-export async function getProject(
-  username: string,
-  id: string
-): Promise<Project | null> {
-  const projects = await getProjects(username);
-  return projects.find((p) => p.id === id) ?? null;
-}
-
-// Записывает снимок участника в слот — во все копии проекта, чтобы
-// остальные участники увидели фото из своих аккаунтов.
+// Записывает снимок участника в слот: файл уходит в хранилище, и остальные
+// участники увидят фото со своих телефонов.
 export async function fillSlot(
   username: string,
   id: string,
   slotIndex: number,
   uri: string
 ): Promise<Project | null> {
-  let result: Project | null = null;
-  const own = await getProject(username, id);
-  const holders = own ? own.participants : [username];
-  for (const user of holders) {
-    const projects = await getProjects(user);
-    const project = projects.find((p) => p.id === id);
-    if (!project || !project.slots[slotIndex]) continue;
-    project.slots[slotIndex].takes[username] = { type: 'photo', uri };
-    await AsyncStorage.setItem(key(user), JSON.stringify(projects));
-    if (user === username) result = project;
+  const userId = await getUserId();
+  if (!userId) return null;
+
+  const { data: existing } = await supabase
+    .from('takes')
+    .select('storage_path')
+    .eq('project_id', id)
+    .eq('slot_index', slotIndex)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  const path = `${id}/slot${slotIndex}-${userId}-${Date.now()}.jpg`;
+  await uploadMedia(uri, path, 'image/jpeg');
+
+  const { error } = await supabase.from('takes').upsert({
+    project_id: id,
+    slot_index: slotIndex,
+    user_id: userId,
+    type: 'photo',
+    storage_path: path,
+  });
+  if (error) {
+    await removeMedia([path]);
+    return null;
   }
-  return result;
+
+  if (existing?.storage_path && existing.storage_path !== path) {
+    await removeMedia([existing.storage_path]);
+  }
+  return getProject(username, id);
 }
 
-// Записывает финальный ролик во все копии проекта, чтобы его увидели
-// все участники. Возвращает копию проекта самого пользователя.
+// Загружает финальный ролик в хранилище — его увидят все участники.
 export async function setFinalVideo(
   username: string,
   id: string,
   video: FinalVideo
 ): Promise<Project | null> {
-  let result: Project | null = null;
-  const own = await getProject(username, id);
-  const holders = own ? own.participants : [username];
-  for (const user of holders) {
-    const projects = await getProjects(user);
-    const project = projects.find((p) => p.id === id);
-    if (!project) continue;
-    project.finalVideo = video;
-    await AsyncStorage.setItem(key(user), JSON.stringify(projects));
-    if (user === username) result = project;
+  const { data: current } = await supabase
+    .from('projects')
+    .select('final_video')
+    .eq('id', id)
+    .maybeSingle();
+  const old = (current?.final_video ?? null) as StoredFinalVideo | null;
+
+  const stamp = Date.now();
+  const videoPath = `${id}/final-${stamp}.mp4`;
+  const posterPath = `${id}/final-${stamp}-poster.jpg`;
+  await uploadMedia(video.uri, videoPath, 'video/mp4');
+  await uploadMedia(video.poster, posterPath, 'image/jpeg');
+
+  const stored: StoredFinalVideo = {
+    path: videoPath,
+    posterPath,
+    by: video.by,
+    createdAt: video.createdAt,
+  };
+  const { error } = await supabase
+    .from('projects')
+    .update({ final_video: stored })
+    .eq('id', id);
+  if (error) {
+    await removeMedia([videoPath, posterPath]);
+    return null;
   }
-  return result;
+
+  if (old) await removeMedia([old.path, old.posterPath]);
+  return getProject(username, id);
 }
 
-// Удаляет проект у всех участников вместе с файлами снимков.
-export async function deleteProject(username: string, id: string): Promise<void> {
-  const own = await getProject(username, id);
-  const holders = own ? own.participants : [username];
-
-  if (own) {
-    for (const slot of own.slots) {
-      for (const take of Object.values(slot.takes)) {
-        if (!take.uri) continue;
-        try {
-          new File(take.uri).delete();
-        } catch {
-          // файла уже нет — не страшно
-        }
-      }
+// Удаляет проект у всех участников вместе с файлами в хранилище.
+// Право на удаление проверяет сервер: это может сделать только владелец.
+export async function deleteProject(_username: string, id: string): Promise<void> {
+  try {
+    const { data: files } = await supabase.storage.from('media').list(id);
+    if (files && files.length > 0) {
+      await removeMedia(files.map((f) => `${id}/${f.name}`));
     }
-    for (const uri of [own.finalVideo?.uri, own.finalVideo?.poster]) {
-      if (!uri) continue;
-      try {
-        new File(uri).delete();
-      } catch {
-        // файла уже нет — не страшно
-      }
-    }
+  } catch {
+    // файлы подчистим в другой раз — главное удалить проект
   }
-
-  for (const user of holders) {
-    const projects = await getProjects(user);
-    const rest = projects.filter((p) => p.id !== id);
-    if (rest.length !== projects.length) {
-      await AsyncStorage.setItem(key(user), JSON.stringify(rest));
-    }
-    await removeInvite(user, id);
-  }
+  await supabase.from('projects').delete().eq('id', id);
 }
+
+// ---------------------------------------------------------------------------
+// Чистые помощники (не ходят в сеть)
+// ---------------------------------------------------------------------------
 
 export function totalCount(project: Project): number {
   return project.slots.length * project.participants.length;
@@ -390,7 +531,7 @@ export type SlotState = 'done' | 'open' | 'future';
 // Учитывает день съёмки: до него все отсечки future, после — open.
 export function slotStates(project: Project): SlotState[] {
   const now = new Date();
-  if (project.type === 'myday') {
+  if (hasTimedSlots(project)) {
     return project.slots.map((slot, i) => {
       if (project.participants.every((p) => slot.takes[p])) return 'done';
       const target = slotDateTime(project, i);
@@ -398,7 +539,7 @@ export function slotStates(project: Project): SlotState[] {
       return 'open';
     });
   }
-  // countdown: отсечки идут по порядку, открыта первая незаполненная
+  // старый countdown без момента события: открыта первая незаполненная
   const next = nextSlotIndex(project);
   return project.slots.map((slot, i) => {
     if (project.participants.every((p) => slot.takes[p])) return 'done';
@@ -406,16 +547,23 @@ export function slotStates(project: Project): SlotState[] {
   });
 }
 
+// «32 min» / «3 h 10 min» / «2 d 5 h» — сколько осталось до момента.
+function formatWait(mins: number): string {
+  if (mins < 60) return `${mins} min`;
+  if (mins < 1440) return `${Math.floor(mins / 60)} h ${mins % 60} min`;
+  return `${Math.floor(mins / 1440)} d ${Math.floor((mins % 1440) / 60)} h`;
+}
+
 // Текст баннера: ближайшая БУДУЩАЯ отсечка, а не первая незаполненная.
 export function bannerText(project: Project): string {
   if (isReady(project)) return '';
-  if (project.type !== 'myday') {
+  if (!hasTimedSlots(project)) {
     const next = nextSlotIndex(project);
     return next >= 0 ? `Next photo: ${project.slots[next].label}` : '';
   }
   // День съёмки ещё не наступил — просто говорим, когда начнётся.
   const today = toISODate(new Date());
-  if (project.date && project.date > today) {
+  if (project.type === 'myday' && project.date && project.date > today) {
     return `Starts on ${formatDay(project.date)}`;
   }
   const now = new Date();
@@ -434,18 +582,17 @@ export function bannerText(project: Project): string {
     }
   }
   if (best) {
-    const time =
-      best.mins < 60
-        ? `${best.mins} min`
-        : `${Math.floor(best.mins / 60)} h ${best.mins % 60} min`;
-    return `Next photo at ${best.label}, in ${time}`;
+    const time = formatWait(best.mins);
+    return project.type === 'myday'
+      ? `Next photo at ${best.label}, in ${time}`
+      : `Next photo: ${best.label}, in ${time}`;
   }
   if (missed) return 'You can still add missed photos';
   return '';
 }
 
-// Минуты до ближайшей сегодняшней отсечки, которую пользователь ещё не снял,
-// по всем проектам my day; null, если таких нет.
+// Минуты до ближайшей отсечки в ближайшие сутки, которую пользователь ещё
+// не снял: сегодняшние my day и countdown-отсечки; null, если таких нет.
 export function minutesToNextPhoto(
   projects: Project[],
   username: string
@@ -454,14 +601,18 @@ export function minutesToNextPhoto(
   const now = new Date();
   const today = toISODate(now);
   for (const project of projects) {
-    if (project.type !== 'myday') continue;
-    if (project.date && project.date !== today) continue;
+    if (project.type === 'myday') {
+      if (project.date && project.date !== today) continue;
+    } else if (!hasTimedSlots(project)) {
+      continue;
+    }
     for (let i = 0; i < project.slots.length; i++) {
       if (project.slots[i].takes[username]) continue;
       const target = slotDateTime(project, i);
       if (!target) continue;
       const mins = Math.round((target.getTime() - now.getTime()) / 60000);
-      if (mins > 0 && (best === null || mins < best)) best = mins;
+      if (mins <= 0 || mins >= 1440) continue; // дальние отсечки не торопят
+      if (best === null || mins < best) best = mins;
     }
   }
   return best;
@@ -494,7 +645,14 @@ export function previewPhotos(project: Project): string[] | null {
 
 export function statusLine(project: Project): string {
   if (isReady(project)) return 'Ready to generate';
-  if (project.type === 'countdown') return project.countdownLabel ?? 'upcoming';
+  if (project.type === 'countdown') {
+    if (!project.eventAt) return project.countdownLabel ?? 'upcoming';
+    const mins = Math.round(
+      (new Date(project.eventAt).getTime() - Date.now()) / 60000
+    );
+    if (mins > 0) return `Event in ${formatWait(mins)}`;
+    return `${filledCount(project)} of ${totalCount(project)} photos`;
+  }
   if (project.date && project.date > toISODate(new Date())) {
     return `Starts ${formatDay(project.date)}`;
   }

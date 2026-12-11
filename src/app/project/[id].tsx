@@ -39,10 +39,6 @@ const tileColors = [palette.blue300, palette.ochre300, palette.blue100, palette.
 const avatarBg = [palette.blue100, palette.ochre100, '#D9C6A8'];
 const avatarFg = [palette.blue500, palette.ochre500, palette.ochre500];
 
-function photoFileName(projectId: string, slotIndex: number): string {
-  return `${projectId}-${slotIndex}-${Date.now()}.jpg`;
-}
-
 export default function ProjectScreen() {
   const { id, shot } = useLocalSearchParams<{ id: string; shot?: string }>();
   const [username, setUsername] = useState<string | null>(null);
@@ -68,27 +64,17 @@ export default function ProjectScreen() {
   const savePhoto = useCallback(
     async (proj: Project, user: string, slotIndex: number, uri: string) => {
       try {
-        // Снимок лежит в кэше, который система может очистить, —
-        // копируем в постоянную папку приложения.
-        const src = new File(uri);
-        const dest = new File(Paths.document, photoFileName(proj.id, slotIndex));
-        await src.copy(dest);
-        const previous = proj.slots[slotIndex]?.takes[user]?.uri;
-        const updated = await fillSlot(user, proj.id, slotIndex, dest.uri);
+        // Снимок загружается в облачное хранилище — участники проекта
+        // увидят его со своих телефонов; старый файл сервер подчищает сам.
+        const updated = await fillSlot(user, proj.id, slotIndex, uri);
         if (updated) {
           applyProject(updated);
           syncProjectReminders(updated, user);
-        }
-        // При замене фото подчищаем старый файл.
-        if (previous && previous !== dest.uri) {
-          try {
-            new File(previous).delete();
-          } catch {
-            // файла уже нет — не страшно
-          }
+        } else {
+          Alert.alert('Could not save photo', 'Check your connection and try again.');
         }
       } catch {
-        Alert.alert('Could not save photo', 'Please try again.');
+        Alert.alert('Could not save photo', 'Check your connection and try again.');
       }
     },
     [applyProject]
@@ -394,7 +380,7 @@ export default function ProjectScreen() {
           {project.slots.map((slot, i) => {
             const state = states[i] ?? 'future';
             return (
-              <View key={slot.label} style={styles.slotRow}>
+              <View key={`${i}-${slot.label}`} style={styles.slotRow}>
                 <View style={styles.railColumn}>
                   <View
                     style={[

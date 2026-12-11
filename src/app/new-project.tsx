@@ -18,17 +18,27 @@ import { AppHeader } from '@/components/app-header';
 import { colors, FieldLabel, FormInput, PrimaryButton } from '@/components/auth-ui';
 import { getSession, searchUsernames } from '@/lib/auth';
 import { syncProjectReminders } from '@/lib/notifications';
-import { createProject, formatDay, toISODate } from '@/lib/projects';
+import {
+  CountdownMark,
+  CountdownUnit,
+  createCountdownProject,
+  createProject,
+  formatDay,
+  markLabel,
+  MAX_COUNTDOWN_MARKS,
+  ProjectType,
+  toISODate,
+} from '@/lib/projects';
 import { palette } from '@/lib/theme';
 
 const MAX_CO_CREATORS = 3; // группа 1–4 человека вместе с автором
 
 // Индикатор шагов в стиле логотипа: пройденные — синие, текущий — охра,
 // будущие — пунктирные.
-function StepDots({ step }: { step: number }) {
+function StepDots({ step, total }: { step: number; total: number }) {
   return (
     <View style={styles.stepsRow}>
-      {[1, 2, 3, 4, 5].map((i) => (
+      {Array.from({ length: total }, (_, i) => i + 1).map((i) => (
         <View
           key={i}
           style={[
@@ -39,7 +49,9 @@ function StepDots({ step }: { step: number }) {
           ]}
         />
       ))}
-      <Text style={styles.stepsText}>Step {step} of 5</Text>
+      <Text style={styles.stepsText}>
+        Step {step} of {total}
+      </Text>
     </View>
   );
 }
@@ -64,12 +76,14 @@ function monthCells(year: number, month: number): (number | null)[] {
   return cells;
 }
 
-// Календарь на месяц: прошедшие дни недоступны, выбранный — синий.
+// Календарь на месяц: прошедшие дни недоступны (кроме allowPast — у события
+// countdown дата может быть любой), выбранный — синий.
 function Calendar({
   year,
   month,
   selected,
   todayIso,
+  allowPast,
   onSelect,
   onMonthChange,
 }: {
@@ -77,12 +91,13 @@ function Calendar({
   month: number;
   selected: string;
   todayIso: string;
+  allowPast?: boolean;
   onSelect: (iso: string) => void;
   onMonthChange: (year: number, month: number) => void;
 }) {
   const cells = monthCells(year, month);
   const currentIso = `${year}-${pad2(month + 1)}`;
-  const canGoBack = currentIso > todayIso.slice(0, 7);
+  const canGoBack = allowPast || currentIso > todayIso.slice(0, 7);
 
   function shift(delta: number) {
     const d = new Date(year, month + delta, 1);
@@ -126,7 +141,7 @@ function Calendar({
         {cells.map((day, i) => {
           if (day === null) return <View key={`e-${i}`} style={styles.calCell} />;
           const iso = `${year}-${pad2(month + 1)}-${pad2(day)}`;
-          const past = iso < todayIso;
+          const past = !allowPast && iso < todayIso;
           const isSelected = iso === selected;
           const isToday = iso === todayIso;
           return (
@@ -161,10 +176,20 @@ function Calendar({
 }
 
 const ITEM_H = 48;
-const HOURS = Array.from({ length: 24 }, (_, i) => i);
+const HOUR_LABELS = Array.from({ length: 24 }, (_, i) => `${pad2(i)}:00`);
+const HH_LABELS = Array.from({ length: 24 }, (_, i) => pad2(i));
+const MM_LABELS = Array.from({ length: 60 }, (_, i) => pad2(i));
 
-// Колесо выбора часа: три видимые строки, выбранная — по центру.
-function HourWheel({ value, onChange }: { value: number; onChange: (h: number) => void }) {
+// Колесо выбора значения: три видимые строки, выбранный индекс — по центру.
+function Wheel({
+  labels,
+  value,
+  onChange,
+}: {
+  labels: string[];
+  value: number; // индекс в labels
+  onChange: (index: number) => void;
+}) {
   const ref = useRef<ComponentRef<typeof ScrollView>>(null);
   const initialised = useRef(false);
 
@@ -185,13 +210,13 @@ function HourWheel({ value, onChange }: { value: number; onChange: (h: number) =
         }}
         onMomentumScrollEnd={(e) => {
           const index = Math.round(e.nativeEvent.contentOffset.y / ITEM_H);
-          onChange(Math.min(23, Math.max(0, index)));
+          onChange(Math.min(labels.length - 1, Math.max(0, index)));
         }}
       >
-        {HOURS.map((h) => (
-          <View key={h} style={styles.wheelItem}>
-            <Text style={[styles.wheelText, h === value && styles.wheelTextActive]}>
-              {String(h).padStart(2, '0')}:00
+        {labels.map((label, i) => (
+          <View key={label} style={styles.wheelItem}>
+            <Text style={[styles.wheelText, i === value && styles.wheelTextActive]}>
+              {label}
             </Text>
           </View>
         ))}
@@ -200,9 +225,144 @@ function HourWheel({ value, onChange }: { value: number; onChange: (h: number) =
   );
 }
 
+const UNITS: { key: CountdownUnit; label: string }[] = [
+  { key: 'minutes', label: 'minutes' },
+  { key: 'hours', label: 'hours' },
+  { key: 'days', label: 'days' },
+  { key: 'months', label: 'months' },
+];
+
+// Примерная длительность отсечки в минутах — для сортировки и поиска дублей.
+function approxMinutes(mark: CountdownMark): number {
+  const perUnit: Record<CountdownUnit, number> = {
+    minutes: 1,
+    hours: 60,
+    days: 1440,
+    months: 43200,
+  };
+  return mark.value * perUnit[mark.unit];
+}
+
+// Редактор отсечек одного направления: число + размерность, список добавленных
+// хронологически («5 days before» → … → «30 minutes before»), максимум 10.
+function MilestoneEditor({
+  direction,
+  items,
+  onChange,
+}: {
+  direction: 'before' | 'after';
+  items: CountdownMark[];
+  onChange: (items: CountdownMark[]) => void;
+}) {
+  const [value, setValue] = useState('');
+  const [unit, setUnit] = useState<CountdownUnit>('days');
+  const full = items.length >= MAX_COUNTDOWN_MARKS;
+
+  function add() {
+    const v = parseInt(value, 10);
+    if (!Number.isInteger(v) || v < 1 || v > 999) {
+      Alert.alert('Enter a number', 'Use a whole number from 1 to 999.');
+      return;
+    }
+    const mark = { value: v, unit };
+    if (items.some((m) => approxMinutes(m) === approxMinutes(mark))) {
+      Alert.alert('Already added', `${markLabel(mark, direction)} is already in the list.`);
+      return;
+    }
+    // Храним хронологически: до события — от дальней к ближней.
+    const sorted = [...items, mark].sort((a, b) =>
+      direction === 'before'
+        ? approxMinutes(b) - approxMinutes(a)
+        : approxMinutes(a) - approxMinutes(b)
+    );
+    onChange(sorted);
+    setValue('');
+  }
+
+  return (
+    <View>
+      {items.length > 0 && (
+        <View style={styles.marksList}>
+          {items.map((mark) => (
+            <View key={`${mark.value}-${mark.unit}`} style={styles.chip}>
+              <Text style={styles.chipText}>{markLabel(mark, direction)}</Text>
+              <Pressable
+                hitSlop={6}
+                onPress={() => onChange(items.filter((m) => m !== mark))}
+                accessibilityRole="button"
+                accessibilityLabel={`Remove ${markLabel(mark, direction)}`}
+              >
+                <Ionicons name="close" size={14} color={palette.blue500} />
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      )}
+
+      {!full && (
+        <>
+          <View style={styles.markInputRow}>
+            <TextInput
+              value={value}
+              onChangeText={setValue}
+              placeholder="5"
+              placeholderTextColor={colors.placeholder}
+              keyboardType="number-pad"
+              maxLength={3}
+              style={styles.markValueInput}
+            />
+            <View style={styles.unitRow}>
+              {UNITS.map((u) => (
+                <Pressable
+                  key={u.key}
+                  onPress={() => setUnit(u.key)}
+                  style={[styles.unitPill, unit === u.key && styles.unitPillActive]}
+                  accessibilityRole="button"
+                  accessibilityLabel={u.label}
+                >
+                  <Text
+                    style={[
+                      styles.unitPillText,
+                      unit === u.key && styles.unitPillTextActive,
+                    ]}
+                  >
+                    {u.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+          <Pressable
+            onPress={add}
+            style={({ pressed }) => [
+              styles.addMarkButton,
+              value.trim() === '' && { opacity: 0.4 },
+              pressed && { opacity: 0.7 },
+            ]}
+            disabled={value.trim() === ''}
+            accessibilityRole="button"
+            accessibilityLabel="Add milestone"
+          >
+            <Ionicons name="add" size={18} color={palette.blue500} />
+            <Text style={styles.addMarkText}>
+              Add {value.trim() ? markLabel({ value: parseInt(value, 10) || 1, unit }, direction) : 'milestone'}
+            </Text>
+          </Pressable>
+        </>
+      )}
+      <Text style={styles.hint}>
+        {full
+          ? `Maximum ${MAX_COUNTDOWN_MARKS} milestones ${direction} the event.`
+          : `Up to ${MAX_COUNTDOWN_MARKS} milestones ${direction} the event. At each one, everyone gets a reminder to take a photo.`}
+      </Text>
+    </View>
+  );
+}
+
 export default function NewProjectScreen() {
   const [username, setUsername] = useState<string | null>(null);
   const [step, setStep] = useState(1);
+  const [type, setType] = useState<ProjectType>('myday');
 
   const [name, setName] = useState('');
   const [query, setQuery] = useState('');
@@ -215,7 +375,21 @@ export default function NewProjectScreen() {
   const [calMonth, setCalMonth] = useState(() => new Date().getMonth());
   const [startHour, setStartHour] = useState(9);
   const [endHour, setEndHour] = useState(21);
+  // Countdown: время события и отсечки до/после с подписью кадра события.
+  const [eventHour, setEventHour] = useState(12);
+  const [eventMinute, setEventMinute] = useState(0);
+  const [before, setBefore] = useState<CountdownMark[]>([]);
+  const [after, setAfter] = useState<CountdownMark[]>([]);
+  const [eventLabel, setEventLabel] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const totalSteps = type === 'myday' ? 5 : 7;
+
+  // Момент события из выбранных даты и времени (локальное время телефона).
+  function eventDate(): Date {
+    const [y, m, d] = date.split('-').map(Number);
+    return new Date(y, m - 1, d, eventHour, eventMinute, 0, 0);
+  }
 
   useEffect(() => {
     getSession().then((user) => {
@@ -255,18 +429,50 @@ export default function NewProjectScreen() {
   async function handleStart() {
     if (!username) return;
     setBusy(true);
-    const project = await createProject({
-      owner: username,
-      name,
-      coCreators,
-      date,
-      startHour,
-      endHour,
-    });
-    // Сразу планируем локальные напоминания на отсечки дня съёмки.
-    await syncProjectReminders(project, username);
-    setBusy(false);
-    router.replace(`/project/${project.id}`);
+    try {
+      const project =
+        type === 'myday'
+          ? await createProject({
+              owner: username,
+              name,
+              coCreators,
+              date,
+              startHour,
+              endHour,
+            })
+          : await createCountdownProject({
+              owner: username,
+              name,
+              coCreators,
+              eventAt: eventDate(),
+              eventLabel,
+              before,
+              after,
+            });
+      // Сразу планируем локальные напоминания на будущие отсечки.
+      await syncProjectReminders(project, username);
+      router.replace(`/project/${project.id}`);
+    } catch {
+      Alert.alert('Could not create project', 'Check your connection and try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Шаг даты события: прошедший момент допустим, но только с подтверждением.
+  function handleEventDateNext() {
+    if (eventDate().getTime() <= Date.now()) {
+      Alert.alert(
+        'Event is in the past',
+        'This event is earlier than the current date and time. Count down to it anyway?',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Yes, continue', onPress: () => setStep(5) },
+        ]
+      );
+      return;
+    }
+    setStep(5);
   }
 
   const timeValid = endHour > startHour;
@@ -285,12 +491,21 @@ export default function NewProjectScreen() {
           </Pressable>
 
           <Text style={styles.title}>New project</Text>
-          <StepDots step={step} />
+          <StepDots step={step} total={totalSteps} />
 
           {step === 1 && (
             <View style={styles.flex}>
               <FieldLabel>Select type</FieldLabel>
-              <View style={[styles.typeCard, styles.typeCardSelected]}>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.typeCard,
+                  type === 'myday' && styles.typeCardSelected,
+                  pressed && { opacity: 0.7 },
+                ]}
+                onPress={() => setType('myday')}
+                accessibilityRole="button"
+                accessibilityLabel="My day your day"
+              >
                 <View style={[styles.typeIcon, { backgroundColor: palette.blue300 }]}>
                   <Ionicons name="sunny-outline" size={24} color="#fff" />
                 </View>
@@ -300,12 +515,16 @@ export default function NewProjectScreen() {
                     A reminder every hour. Compare how your days go.
                   </Text>
                 </View>
-              </View>
+              </Pressable>
               <Pressable
-                style={({ pressed }) => [styles.typeCard, pressed && { opacity: 0.7 }]}
-                onPress={() =>
-                  Alert.alert('Countdown', 'Countdown projects are coming soon.')
-                }
+                style={({ pressed }) => [
+                  styles.typeCard,
+                  type === 'countdown' && styles.typeCardSelected,
+                  pressed && { opacity: 0.7 },
+                ]}
+                onPress={() => setType('countdown')}
+                accessibilityRole="button"
+                accessibilityLabel="Countdown"
               >
                 <View style={[styles.typeIcon, { backgroundColor: palette.ochre200 }]}>
                   <Ionicons name="time-outline" size={24} color="#fff" />
@@ -412,7 +631,7 @@ export default function NewProjectScreen() {
             </View>
           )}
 
-          {step === 4 && (
+          {step === 4 && type === 'myday' && (
             <View style={styles.flex}>
               <FieldLabel>Pick a day</FieldLabel>
               <Calendar
@@ -442,13 +661,13 @@ export default function NewProjectScreen() {
             </View>
           )}
 
-          {step === 5 && (
+          {step === 5 && type === 'myday' && (
             <View style={styles.flex}>
               <FieldLabel>Start time</FieldLabel>
-              <HourWheel value={startHour} onChange={setStartHour} />
+              <Wheel labels={HOUR_LABELS} value={startHour} onChange={setStartHour} />
 
               <FieldLabel>End time</FieldLabel>
-              <HourWheel value={endHour} onChange={setEndHour} />
+              <Wheel labels={HOUR_LABELS} value={endHour} onChange={setEndHour} />
 
               <Text style={styles.hint}>
                 Every hour between start and end, you&apos;ll get a reminder to take
@@ -462,6 +681,102 @@ export default function NewProjectScreen() {
                 <PrimaryButton
                   title="Start"
                   enabled={timeValid && !busy}
+                  onPress={handleStart}
+                />
+              </View>
+            </View>
+          )}
+
+          {step === 4 && type === 'countdown' && (
+            <ScrollView
+              style={styles.flex}
+              contentContainerStyle={styles.scrollStep}
+              showsVerticalScrollIndicator={false}
+            >
+              <FieldLabel>Event date</FieldLabel>
+              <Calendar
+                year={calYear}
+                month={calMonth}
+                selected={date}
+                todayIso={todayIso}
+                allowPast
+                onSelect={setDate}
+                onMonthChange={(y, m) => {
+                  setCalYear(y);
+                  setCalMonth(m);
+                }}
+              />
+
+              <FieldLabel>Event time</FieldLabel>
+              <View style={styles.timeRow}>
+                <View style={styles.flex}>
+                  <Wheel labels={HH_LABELS} value={eventHour} onChange={setEventHour} />
+                </View>
+                <Text style={styles.timeColon}>:</Text>
+                <View style={styles.flex}>
+                  <Wheel
+                    labels={MM_LABELS}
+                    value={eventMinute}
+                    onChange={setEventMinute}
+                  />
+                </View>
+              </View>
+              <Text style={styles.hint}>
+                The countdown leads to {formatDay(date)}, {pad2(eventHour)}:
+                {pad2(eventMinute)}.
+              </Text>
+
+              <View style={styles.bottom}>
+                <PrimaryButton
+                  title="Next"
+                  enabled={date !== ''}
+                  onPress={handleEventDateNext}
+                />
+              </View>
+            </ScrollView>
+          )}
+
+          {step === 5 && type === 'countdown' && (
+            <View style={styles.flex}>
+              <FieldLabel>Milestones before the event</FieldLabel>
+              <MilestoneEditor direction="before" items={before} onChange={setBefore} />
+
+              <View style={styles.bottom}>
+                <PrimaryButton title="Next" enabled onPress={() => setStep(6)} />
+              </View>
+            </View>
+          )}
+
+          {step === 6 && type === 'countdown' && (
+            <View style={styles.flex}>
+              <FieldLabel>Milestones after the event</FieldLabel>
+              <MilestoneEditor direction="after" items={after} onChange={setAfter} />
+
+              <View style={styles.bottom}>
+                <PrimaryButton title="Next" enabled onPress={() => setStep(7)} />
+              </View>
+            </View>
+          )}
+
+          {step === 7 && type === 'countdown' && (
+            <View style={styles.flex}>
+              <FieldLabel>Caption for the event photo</FieldLabel>
+              <FormInput
+                value={eventLabel}
+                onChangeText={setEventLabel}
+                placeholder="e.g. Surgery, Arrived, At last"
+                autoCapitalize="sentences"
+                maxLength={24}
+              />
+              <Text style={styles.hint}>
+                This caption marks the event itself in the timeline and on the
+                final video, between “before” and “after” photos.
+              </Text>
+
+              <View style={styles.bottom}>
+                <PrimaryButton
+                  title="Start"
+                  enabled={eventLabel.trim().length > 0 && !busy}
                   onPress={handleStart}
                 />
               </View>
@@ -714,5 +1029,84 @@ const styles = StyleSheet.create({
     fontSize: 20,
     fontWeight: '700',
     color: colors.text,
+  },
+  // Шаг с календарём и временем события не помещается на малых экранах.
+  scrollStep: {
+    flexGrow: 1,
+    paddingBottom: 8,
+  },
+  timeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  timeColon: {
+    fontSize: 24,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  marksList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 14,
+  },
+  markInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  markValueInput: {
+    width: 64,
+    height: 48,
+    borderWidth: 1.5,
+    borderColor: palette.blue500,
+    borderRadius: 8,
+    textAlign: 'center',
+    fontSize: 18,
+    color: colors.text,
+  },
+  unitRow: {
+    flex: 1,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  unitPill: {
+    borderWidth: 1.5,
+    borderColor: palette.grey200,
+    borderRadius: 16,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+  },
+  unitPillActive: {
+    borderColor: palette.blue500,
+    backgroundColor: '#DDEDFB',
+  },
+  unitPillText: {
+    fontSize: 13,
+    color: colors.textMuted,
+    fontWeight: '500',
+  },
+  unitPillTextActive: {
+    color: palette.blue500,
+  },
+  addMarkButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    alignSelf: 'flex-start',
+    marginTop: 12,
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: palette.blue500,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  addMarkText: {
+    fontSize: 14,
+    color: palette.blue500,
+    fontWeight: '500',
   },
 });

@@ -1,14 +1,17 @@
 import { Ionicons } from '@expo/vector-icons';
+import { File, Paths } from 'expo-file-system';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Sharing from 'expo-sharing';
 import { useVideoPlayer, VideoView } from 'expo-video';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { useState } from 'react';
+import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 // Просмотр финального ролика проекта: открывается после генерации
 // и по нажатию на превью «Final video» в таймлайне.
 export default function FinalVideoScreen() {
   const { uri, name } = useLocalSearchParams<{ uri: string; name?: string }>();
+  const [downloading, setDownloading] = useState(false);
 
   const player = useVideoPlayer(uri ? { uri } : null, (p) => {
     p.loop = true;
@@ -16,12 +19,31 @@ export default function FinalVideoScreen() {
   });
 
   async function handleShare() {
-    if (!uri) return;
-    if (await Sharing.isAvailableAsync()) {
-      await Sharing.shareAsync(uri, {
+    if (!uri || downloading) return;
+    if (!(await Sharing.isAvailableAsync())) return;
+    try {
+      let localUri = uri;
+      // Ролик лежит на сервере (например, его сгенерировал другой
+      // участник) — для шаринга сначала скачиваем во временную папку.
+      if (uri.startsWith('http')) {
+        setDownloading(true);
+        const dest = new File(Paths.cache, 'filly-share.mp4');
+        try {
+          dest.delete();
+        } catch {
+          // файла ещё не было
+        }
+        const file = await File.downloadFileAsync(uri, dest);
+        localUri = file.uri;
+      }
+      await Sharing.shareAsync(localUri, {
         mimeType: 'video/mp4',
         UTI: 'public.mpeg-4',
       });
+    } catch {
+      Alert.alert('Could not share video', 'Check your connection and try again.');
+    } finally {
+      setDownloading(false);
     }
   }
 

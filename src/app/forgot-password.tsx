@@ -17,29 +17,40 @@ import {
   PasswordInput,
   PrimaryButton,
 } from '@/components/auth-ui';
-import { emailExists, isValidEmail, resetPassword } from '@/lib/auth';
+import {
+  confirmPasswordReset,
+  emailExists,
+  isValidEmail,
+  requestPasswordReset,
+} from '@/lib/auth';
 
-// ВРЕМЕННО: письмо не отправляется (нет сервера). Если почта найдена,
-// новый пароль задаётся прямо здесь. С подключением Supabase этот экран
-// будет отправлять настоящее письмо со ссылкой для сброса.
+// Сброс пароля: Supabase отправляет на почту 6-значный код, пользователь
+// вводит его вместе с новым паролем — всё внутри приложения, без ссылок.
 export default function ForgotPasswordScreen() {
   const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [step, setStep] = useState<'email' | 'newPassword' | 'done'>('email');
+  const [step, setStep] = useState<'email' | 'code' | 'done'>('email');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const canCheckEmail = isValidEmail(email) && !busy;
-  const canSave = newPassword.length > 0 && !busy;
+  const canSendCode = isValidEmail(email) && !busy;
+  const canSave = code.trim().length > 0 && newPassword.length > 0 && !busy;
 
-  async function handleCheckEmail() {
+  async function handleSendCode() {
     setBusy(true);
     setError('');
     const found = await emailExists(email);
-    if (found) {
-      setStep('newPassword');
-    } else {
+    if (!found) {
       setError('No account found with this email');
+      setBusy(false);
+      return;
+    }
+    const result = await requestPasswordReset(email);
+    if (result.ok) {
+      setStep('code');
+    } else {
+      setError(result.error);
     }
     setBusy(false);
   }
@@ -47,7 +58,7 @@ export default function ForgotPasswordScreen() {
   async function handleSave() {
     setBusy(true);
     setError('');
-    const result = await resetPassword(email, newPassword);
+    const result = await confirmPasswordReset(email, code, newPassword);
     if (result.ok) {
       setStep('done');
     } else {
@@ -80,9 +91,9 @@ export default function ForgotPasswordScreen() {
             />
 
             <PrimaryButton
-              title="Reset password"
-              enabled={canCheckEmail}
-              onPress={handleCheckEmail}
+              title="Send reset code"
+              enabled={canSendCode}
+              onPress={handleSendCode}
             />
 
             <FooterLink
@@ -93,12 +104,24 @@ export default function ForgotPasswordScreen() {
           </>
         )}
 
-        {step === 'newPassword' && (
+        {step === 'code' && (
           <>
             <Text style={styles.hint}>
-              Account found for {email.trim().toLowerCase()}. Create a new
-              password below.
+              We sent a 6-digit code to {email.trim().toLowerCase()}. Enter it
+              below with your new password.
             </Text>
+
+            <FieldLabel>Code from email</FieldLabel>
+            <FormInput
+              value={code}
+              onChangeText={(t) => {
+                setCode(t);
+                if (error) setError('');
+              }}
+              placeholder="123456"
+              keyboardType="number-pad"
+              hasError={!!error}
+            />
 
             <FieldLabel>New password</FieldLabel>
             <PasswordInput
