@@ -34,6 +34,19 @@ Run lint and typecheck before declaring any task done.
 Use EAS to build, sign, and submit the app in the cloud (`eas build`, `eas submit`) and to ship over-the-air updates (`eas update`) — no local Xcode or Android Studio required. Run EAS CLI as `bunx eas-cli <command>` in Bun projects, or `npx eas-cli@latest <command>` otherwise; substitute that for bare `eas` in docs examples.
 Docs: https://docs.expo.dev/eas/index.md
 
+Release commands for this project:
+
+```bash
+# JS/asset-only change — over-the-air update, no store release needed
+npx eas-cli@latest update --channel production --environment production --message "<what changed>"
+
+# Native change (new native module, app.json/plugins change, version bump) — full rebuild
+npx eas-cli@latest build --platform ios --profile production
+npx eas-cli@latest submit --platform ios
+```
+
+OTA updates reach only builds with the same `version` in app.json (runtimeVersion policy `appVersion`): after bumping the version, ship a new build first. If `supabase/schema.sql` changed, run it in the Supabase SQL Editor (idempotent) before shipping code that depends on it.
+
 ## Rules
 
 - If `ios/` and `android/` directories do not exist, they are generated (Continuous Native Generation). Never create or edit them by hand — configure native behavior in `app.json` and config plugins.

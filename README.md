@@ -25,6 +25,29 @@ In the output, you'll find options to open the app in a
 
 You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
 
+## Releasing updates
+
+Два способа доставить изменения пользователям:
+
+**Только JS/ассеты (экраны, логика, картинки) — OTA, без магазина, минуты:**
+
+```bash
+npx eas-cli@latest update --channel production --environment production --message "что изменилось"
+```
+
+Обновление получат установленные сборки той же версии приложения (`version` в app.json, политика `appVersion`). Приложение скачивает его в фоне и применяет при следующем перезапуске.
+
+**Полная сборка — нужна при добавлении нативных модулей/плагинов, изменении app.json (разрешения, иконки) или повышении версии:**
+
+```bash
+npx eas-cli@latest build --platform ios --profile production
+npx eas-cli@latest submit --platform ios
+```
+
+Версия сборки увеличивается автоматически (`autoIncrement`). После обработки в App Store Connect сборка доступна в TestFlight, в App Store — после ревью.
+
+Если менялась `supabase/schema.sql` — сначала выполнить её в Supabase Dashboard → SQL Editor (скрипт безопасен для повторного запуска), и только потом раздавать код.
+
 ## Get a fresh project
 
 When you're ready, run:
