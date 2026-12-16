@@ -2,8 +2,8 @@ import AVFoundation
 import ExpoModulesCore
 import UIKit
 
-// Склеивает готовые кадры-картинки в mp4 без звуковой дорожки:
-// каждый кадр держится secondsPerImage секунд.
+// Собирает финальный ролик: encode склеивает кадры-картинки в mp4 без звука,
+// mux накладывает на готовый mp4 музыкальную дорожку.
 public class VideoEncoderModule: Module {
   public func definition() -> ModuleDefinition {
     Name("VideoEncoder")
@@ -22,6 +22,22 @@ public class VideoEncoderModule: Module {
           promise.resolve(path)
         } catch {
           promise.reject("E_ENCODE", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("mux") {
+      (videoPath: String, audioPath: String, outputPath: String, promise: Promise) in
+      DispatchQueue.global(qos: .userInitiated).async {
+        do {
+          let path = try VideoEncoderModule.muxAudio(
+            videoPath: videoPath,
+            audioPath: audioPath,
+            outputPath: outputPath
+          )
+          promise.resolve(path)
+        } catch {
+          promise.reject("E_MUX", error.localizedDescription)
         }
       }
     }
@@ -118,6 +134,86 @@ public class VideoEncoderModule: Module {
 
     guard writer.status == .completed else {
       throw error(writer.error?.localizedDescription ?? "Encoding failed")
+    }
+    return out
+  }
+
+  // Накладывает музыку на готовый ролик: аудио зацикливается и обрезается
+  // по длительности видео, обе дорожки копируются без перекодирования.
+  private static func muxAudio(
+    videoPath: String,
+    audioPath: String,
+    outputPath: String
+  ) throws -> String {
+    let videoAsset = AVURLAsset(url: URL(fileURLWithPath: stripScheme(videoPath)))
+    let audioAsset = AVURLAsset(url: URL(fileURLWithPath: stripScheme(audioPath)))
+
+    guard let videoTrack = videoAsset.tracks(withMediaType: .video).first else {
+      throw error("The video file has no video track")
+    }
+    guard let audioTrack = audioAsset.tracks(withMediaType: .audio).first else {
+      throw error("The audio file has no audio track")
+    }
+
+    let composition = AVMutableComposition()
+    guard
+      let compVideo = composition.addMutableTrack(
+        withMediaType: .video,
+        preferredTrackID: kCMPersistentTrackID_Invalid
+      ),
+      let compAudio = composition.addMutableTrack(
+        withMediaType: .audio,
+        preferredTrackID: kCMPersistentTrackID_Invalid
+      )
+    else {
+      throw error("Could not prepare the composition")
+    }
+
+    let videoDuration = videoAsset.duration
+    try compVideo.insertTimeRange(
+      CMTimeRange(start: .zero, duration: videoDuration),
+      of: videoTrack,
+      at: .zero
+    )
+    compVideo.preferredTransform = videoTrack.preferredTransform
+
+    let audioDuration = audioAsset.duration
+    guard audioDuration > .zero else {
+      throw error("The audio file is empty")
+    }
+    var cursor = CMTime.zero
+    while cursor < videoDuration {
+      let remaining = CMTimeSubtract(videoDuration, cursor)
+      let chunk = CMTimeMinimum(audioDuration, remaining)
+      try compAudio.insertTimeRange(
+        CMTimeRange(start: .zero, duration: chunk),
+        of: audioTrack,
+        at: cursor
+      )
+      cursor = CMTimeAdd(cursor, chunk)
+    }
+
+    let out = stripScheme(outputPath)
+    let outUrl = URL(fileURLWithPath: out)
+    try? FileManager.default.removeItem(at: outUrl)
+
+    guard
+      let export = AVAssetExportSession(
+        asset: composition,
+        presetName: AVAssetExportPresetPassthrough
+      )
+    else {
+      throw error("Could not create the export session")
+    }
+    export.outputURL = outUrl
+    export.outputFileType = .mp4
+
+    let semaphore = DispatchSemaphore(value: 0)
+    export.exportAsynchronously { semaphore.signal() }
+    semaphore.wait()
+
+    guard export.status == .completed else {
+      throw error(export.error?.localizedDescription ?? "Could not add the music")
     }
     return out
   }

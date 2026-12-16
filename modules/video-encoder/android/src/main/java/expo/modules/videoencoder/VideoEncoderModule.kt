@@ -16,8 +16,9 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
 
-// Склеивает готовые кадры-картинки в mp4 без звуковой дорожки
-// через Media3 Transformer: каждый кадр держится secondsPerImage секунд.
+// Собирает финальный ролик через Media3 Transformer: encode склеивает
+// кадры-картинки в mp4 без звука (каждый кадр держится secondsPerImage
+// секунд), mux накладывает на готовый mp4 музыкальную дорожку.
 @androidx.annotation.OptIn(UnstableApi::class)
 class VideoEncoderModule : Module() {
   override fun definition() = ModuleDefinition {
@@ -69,6 +70,53 @@ class VideoEncoderModule : Module() {
           transformer.start(composition, out)
         } catch (e: Exception) {
           promise.reject("E_ENCODE", e.message ?: "Export failed", e)
+        }
+      }
+    }
+
+    // Накладывает музыку на готовый ролик: зацикленная аудио-секвенция
+    // автоматически обрезается Transformer'ом по длительности видео.
+    AsyncFunction("mux") { videoPath: String, audioPath: String, outputPath: String, promise: Promise ->
+      val context = appContext.reactContext
+      if (context == null) {
+        promise.reject("E_MUX", "Application context is not available", null)
+        return@AsyncFunction
+      }
+
+      val out = stripScheme(outputPath)
+      File(out).delete()
+
+      // Transformer требует поток с Looper — запускаем на главном.
+      Handler(Looper.getMainLooper()).post {
+        try {
+          val videoItem = EditedMediaItem.Builder(
+            MediaItem.fromUri(Uri.fromFile(File(stripScheme(videoPath))))
+          ).build()
+          val audioItem = EditedMediaItem.Builder(
+            MediaItem.fromUri(Uri.fromFile(File(stripScheme(audioPath))))
+          ).build()
+          val composition = Composition.Builder(
+            EditedMediaItemSequence(listOf(videoItem)),
+            EditedMediaItemSequence(listOf(audioItem), /* isLooping = */ true)
+          ).build()
+          val transformer = Transformer.Builder(context)
+            .addListener(object : Transformer.Listener {
+              override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                promise.resolve(out)
+              }
+
+              override fun onError(
+                composition: Composition,
+                exportResult: ExportResult,
+                exportException: ExportException
+              ) {
+                promise.reject("E_MUX", exportException.message ?: "Export failed", exportException)
+              }
+            })
+            .build()
+          transformer.start(composition, out)
+        } catch (e: Exception) {
+          promise.reject("E_MUX", e.message ?: "Export failed", e)
         }
       }
     }

@@ -6,6 +6,7 @@ import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { ComponentRef, useCallback, useRef, useState } from 'react';
 import {
   Alert,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -33,7 +34,30 @@ import {
   SlotState,
 } from '@/lib/projects';
 import { colors, palette } from '@/lib/theme';
+import { randomTrack, trackFileUri } from '@/lib/tracks';
 import { VideoSlide, VIDEO_H, VIDEO_W } from '@/components/video-slide';
+
+// expo-media-library — нативный модуль. В сборках, собранных до его добавления,
+// require упадёт, и сохранение в галерею просто отключится (без краша).
+let MediaLibrary: typeof import('expo-media-library') | null = null;
+try {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  MediaLibrary = require('expo-media-library');
+} catch {
+  MediaLibrary = null;
+}
+
+// Сохраняет снятое камерой фото в галерею телефона. Это необязательный бонус:
+// если разрешения нет или модуль недоступен, основной поток не прерываем.
+async function saveToGallery(uri: string) {
+  if (!MediaLibrary) return;
+  try {
+    await MediaLibrary.requestPermissionsAsync(true);
+    await MediaLibrary.Asset.create(uri);
+  } catch {
+    // пользователь отказал в доступе или сохранение не удалось — молча пропускаем
+  }
+}
 
 const tileColors = [palette.blue300, palette.ochre300, palette.blue100, palette.ochre200];
 const avatarBg = [palette.blue100, palette.ochre100, '#D9C6A8'];
@@ -47,6 +71,26 @@ export default function ProjectScreen() {
   const [banner, setBanner] = useState('');
   // Чтобы камера из уведомления не открывалась повторно на том же экране.
   const handledShot = useRef<string | null>(null);
+
+  // Полноэкранный просмотр фото: чьё фото и из какой отсечки открыто.
+  // draft — выбранное на замену фото, ещё не сохранённое в проект.
+  const [viewer, setViewer] = useState<{
+    slot: number;
+    user: string;
+    draft?: string;
+  } | null>(null);
+
+  // Выбор нового фото в просмотрщике: показываем как черновик,
+  // в проект сохраняем только после подтверждения при выходе.
+  const pickDraft = useCallback(async () => {
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      quality: 0.8,
+    });
+    if (result.canceled) return;
+    const uri = result.assets[0].uri;
+    setViewer((v) => (v ? { ...v, draft: uri } : v));
+  }, []);
 
   // Генерация видео: какой кадр сейчас отрисован для съёмки view-shot'ом.
   const [generating, setGenerating] = useState(false);
@@ -96,6 +140,8 @@ export default function ProjectScreen() {
         quality: 0.8,
       });
       if (result.canceled) return;
+      // Снимок остаётся и в галерее телефона, не только в проекте.
+      await saveToGallery(result.assets[0].uri);
       await savePhoto(proj, user, slotIndex, result.assets[0].uri);
     },
     [savePhoto]
@@ -230,18 +276,53 @@ export default function ProjectScreen() {
         ? resultPath
         : `file://${resultPath}`;
 
-      // 3. Переносим ролик и постер (первый кадр) в постоянную папку
-      //    и записываем в проект — отметку «Final video» увидят все участники.
+      // 3. Беззвучный мастер остаётся в постоянной папке: из него экран
+      //    финального видео пересобирает ролик с другой музыкой без
+      //    повторной отрисовки кадров.
+      const masterDest = new File(Paths.document, `filly-${project.id}-master.mp4`);
       const videoDest = new File(Paths.document, `filly-${project.id}-final.mp4`);
       const posterDest = new File(Paths.document, `filly-${project.id}-poster.jpg`);
-      for (const old of [videoDest, posterDest]) {
+      for (const old of [masterDest, videoDest, posterDest]) {
         try {
           old.delete();
         } catch {
           // файла ещё не было
         }
       }
-      await new File(encodedUri).copy(videoDest);
+      await new File(encodedUri).copy(masterDest);
+
+      // 4. Подкладываем случайный трек (CC0, встроены в приложение).
+      //    Музыка — бонус: если наложить не удалось (или сборка старая,
+      //    без mux), ролик остаётся без звука.
+      setProgress('Adding music…');
+      let finalSrc = masterDest.uri;
+      let trackId: string | undefined;
+      if (typeof VideoEncoder.mux === 'function') {
+        try {
+          const track = randomTrack();
+          const audioUri = await trackFileUri(track);
+          const mixedTmp = new File(
+            Paths.cache,
+            `filly-${project.id}-${Date.now()}-music.mp4`
+          );
+          const mixedPath = await VideoEncoder.mux(
+            masterDest.uri,
+            audioUri,
+            mixedTmp.uri
+          );
+          finalSrc = mixedPath.startsWith('file://')
+            ? mixedPath
+            : `file://${mixedPath}`;
+          trackId = track.id;
+        } catch {
+          trackId = undefined;
+        }
+      }
+
+      // 5. Переносим ролик и постер (первый кадр) в постоянную папку
+      //    и записываем в проект — отметку «Final video» увидят все участники.
+      setProgress('Uploading…');
+      await new File(finalSrc).copy(videoDest);
       const posterSrc = frames[0].startsWith('file://')
         ? frames[0]
         : `file://${frames[0]}`;
@@ -252,13 +333,20 @@ export default function ProjectScreen() {
         poster: posterDest.uri,
         by: username,
         createdAt: new Date().toISOString(),
+        trackId,
       });
       if (updated) applyProject(updated);
 
-      // 4. Сразу показываем готовое видео (там же кнопка «поделиться»).
+      // 6. Сразу показываем готовое видео (там же кнопки «поделиться»
+      //    и «сменить музыку»).
       router.push({
         pathname: '/final-video',
-        params: { uri: videoDest.uri, name: project.name },
+        params: {
+          uri: videoDest.uri,
+          name: project.name,
+          projectId: project.id,
+          trackId: trackId ?? '',
+        },
       });
     } catch (e) {
       Alert.alert(
@@ -290,6 +378,50 @@ export default function ProjectScreen() {
         },
       ]
     );
+  }
+
+  // Сохранение выбранного черновика: фото уходит в проект,
+  // просмотрщик остаётся открытым уже без пометки «не сохранено».
+  function saveDraft() {
+    if (!viewer?.draft || !project || !username) return;
+    const { slot, draft } = viewer;
+    setViewer((v) => (v ? { ...v, draft: undefined } : v));
+    savePhoto(project, username, slot, draft);
+  }
+
+  // Отмена замены: черновик отбрасывается, возвращается исходное фото.
+  function cancelDraft() {
+    setViewer((v) => (v ? { ...v, draft: undefined } : v));
+  }
+
+  // Закрытие просмотрщика: если выбрано новое фото, сначала спрашиваем,
+  // сохранить его или отменить замену.
+  function closeViewer() {
+    if (!viewer) return;
+    if (viewer.draft && project && username && viewer.user === username) {
+      const { slot, draft } = viewer;
+      Alert.alert(
+        'Save new photo?',
+        'You picked a new photo for this moment.',
+        [
+          {
+            text: 'Save',
+            onPress: () => {
+              setViewer(null);
+              savePhoto(project, username, slot, draft);
+            },
+          },
+          {
+            text: 'Discard',
+            style: 'destructive',
+            onPress: () => setViewer(null),
+          },
+          { text: 'Cancel', style: 'cancel' },
+        ]
+      );
+      return;
+    }
+    setViewer(null);
   }
 
   if (!project) {
@@ -407,14 +539,14 @@ export default function ProjectScreen() {
                       const mine = p === username;
                       return (
                         <View key={p} style={styles.tileWrap}>
-                          {take?.uri && mine && username ? (
-                            // Своё фото можно заменить: по нажатию открывается
-                            // фотоплёнка (специально без камеры).
+                          {take?.uri ? (
+                            // Любое фото открывается на весь экран; своё там же
+                            // можно заменить из фотоплёнки.
                             <Pressable
-                              onPress={() => pickFromLibrary(project, username, i)}
+                              onPress={() => setViewer({ slot: i, user: p })}
                               style={({ pressed }) => [pressed && { opacity: 0.7 }]}
                               accessibilityRole="button"
-                              accessibilityLabel={`Replace photo for ${slot.label}`}
+                              accessibilityLabel={`View photo by ${p} for ${slot.label}`}
                             >
                               <Image
                                 source={{ uri: take.uri }}
@@ -422,13 +554,6 @@ export default function ProjectScreen() {
                                 contentFit="cover"
                               />
                             </Pressable>
-                          ) : take?.uri ? (
-                            <Image
-                              source={{ uri: take.uri }}
-                              style={styles.tile}
-                              contentFit="cover"
-                              accessibilityLabel={`Photo by ${p} for ${slot.label}`}
-                            />
                           ) : take ? (
                             <View
                               style={[
@@ -493,6 +618,8 @@ export default function ProjectScreen() {
                       params: {
                         uri: project.finalVideo!.uri,
                         name: project.name,
+                        projectId: project.id,
+                        trackId: project.finalVideo!.trackId ?? '',
                       },
                     })
                   }
@@ -536,6 +663,110 @@ export default function ProjectScreen() {
           onPress={handleGenerate}
         />
       </ScrollView>
+
+      {viewer !== null &&
+        (() => {
+          const slot = project.slots[viewer.slot];
+          const uri = slot?.takes[viewer.user]?.uri;
+          if (!slot || !uri) return null;
+          const mine = viewer.user === username;
+          return (
+            <Modal
+              visible
+              transparent
+              animationType="fade"
+              onRequestClose={closeViewer}
+            >
+              <View style={styles.viewerBackdrop}>
+                <SafeAreaView style={styles.viewerSafe}>
+                  <View style={styles.viewerHeader}>
+                    <View style={styles.viewerTitleWrap}>
+                      <Text style={styles.viewerTitle}>{slot.label}</Text>
+                      <Text
+                        style={[
+                          styles.viewerSubtitle,
+                          viewer.draft != null && styles.viewerDraftNote,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {viewer.draft != null
+                          ? 'New photo — not saved yet'
+                          : viewer.user}
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={closeViewer}
+                      hitSlop={12}
+                      style={({ pressed }) => [
+                        styles.viewerClose,
+                        pressed && { opacity: 0.6 },
+                      ]}
+                      accessibilityRole="button"
+                      accessibilityLabel="Close photo"
+                    >
+                      <Ionicons name="close" size={26} color="#fff" />
+                    </Pressable>
+                  </View>
+
+                  <Image
+                    source={{ uri: viewer.draft ?? uri }}
+                    style={styles.viewerImage}
+                    contentFit="contain"
+                  />
+
+                  {mine && username ? (
+                    <View style={styles.viewerActions}>
+                      <Pressable
+                        onPress={pickDraft}
+                        style={({ pressed }) => [
+                          styles.viewerChangeButton,
+                          pressed && { opacity: 0.8 },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Change photo for ${slot.label}`}
+                      >
+                        <Ionicons name="images-outline" size={18} color="#fff" />
+                        <Text style={styles.viewerChangeText}>
+                          {viewer.draft != null ? 'Choose another' : 'Change photo'}
+                        </Text>
+                      </Pressable>
+                      {viewer.draft != null && (
+                        <>
+                          <Pressable
+                            onPress={saveDraft}
+                            style={({ pressed }) => [
+                              styles.viewerChangeButton,
+                              styles.viewerSaveButton,
+                              pressed && { opacity: 0.8 },
+                            ]}
+                            accessibilityRole="button"
+                            accessibilityLabel="Save new photo"
+                          >
+                            <Text style={styles.viewerChangeText}>Save</Text>
+                          </Pressable>
+                          <Pressable
+                            onPress={cancelDraft}
+                            style={({ pressed }) => [
+                              styles.viewerChangeButton,
+                              styles.viewerCancelButton,
+                              pressed && { opacity: 0.8 },
+                            ]}
+                            accessibilityRole="button"
+                            accessibilityLabel="Cancel and keep the original photo"
+                          >
+                            <Text style={styles.viewerChangeText}>Cancel</Text>
+                          </Pressable>
+                        </>
+                      )}
+                    </View>
+                  ) : (
+                    <View style={styles.viewerChangeSpacer} />
+                  )}
+                </SafeAreaView>
+              </View>
+            </Modal>
+          );
+        })()}
 
       {slideIndex !== null && (
         <View style={styles.captureHost} pointerEvents="none">
@@ -753,6 +984,85 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0,0,0,0.45)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  // Полноэкранный просмотр фото.
+  viewerBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.95)',
+  },
+  viewerSafe: {
+    flex: 1,
+    paddingHorizontal: 16,
+  },
+  viewerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 10,
+  },
+  viewerTitleWrap: {
+    flex: 1,
+    paddingRight: 12,
+  },
+  viewerTitle: {
+    fontSize: 17,
+    fontWeight: '600',
+    color: '#fff',
+  },
+  viewerSubtitle: {
+    fontSize: 13,
+    color: 'rgba(255,255,255,0.7)',
+    marginTop: 2,
+  },
+  viewerDraftNote: {
+    color: palette.ochre300,
+    fontWeight: '600',
+  },
+  viewerClose: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255,255,255,0.15)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  viewerImage: {
+    flex: 1,
+    borderRadius: 12,
+  },
+  viewerActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    marginVertical: 16,
+  },
+  viewerChangeButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: palette.blue500,
+    borderRadius: 24,
+    paddingHorizontal: 22,
+    paddingVertical: 12,
+  },
+  viewerSaveButton: {
+    backgroundColor: palette.ochre500,
+    paddingHorizontal: 18,
+  },
+  viewerCancelButton: {
+    backgroundColor: 'rgba(255, 255, 255, 0.18)',
+    paddingHorizontal: 18,
+  },
+  viewerChangeText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#fff',
+  },
+  viewerChangeSpacer: {
+    height: 16,
   },
   // Кадр для view-shot рендерится за пределами экрана.
   captureHost: {

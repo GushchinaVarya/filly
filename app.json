@@ -2,7 +2,7 @@
   "expo": {
     "name": "filly",
     "slug": "filly",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "filly",
@@ -48,7 +48,18 @@
       ],
       "expo-sharing",
       "expo-video",
-      "expo-sqlite"
+      "expo-sqlite",
+      [
+        "expo-media-library",
+        {
+          "savePhotosPermission": "Allow filly to save photos you take to your photo library.",
+          "granularPermissions": []
+        }
+      ],
+      "expo-image",
+      "expo-status-bar",
+      "expo-web-browser",
+      "expo-asset"
     ],
     "experiments": {
       "typedRoutes": true,

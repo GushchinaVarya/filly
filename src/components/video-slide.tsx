@@ -130,7 +130,7 @@ export function VideoSlide({
     <View style={styles.slide}>
       {body}
       <View style={styles.watermark}>
-        <Logo scale={0.4} />
+        <Logo scale={0.4} onPhoto />
       </View>
     </View>
   );
@@ -191,14 +191,11 @@ const styles = StyleSheet.create({
     color: '#000',
     letterSpacing: 1,
   },
-  // Маленький логотип filly в правом верхнем углу кадра.
+  // Маленький логотип filly в правом верхнем углу кадра,
+  // без плашки — прозрачный поверх фото (вариант Logo onPhoto).
   watermark: {
     position: 'absolute',
     top: 14,
     right: 14,
-    backgroundColor: 'rgba(255,255,255,0.92)',
-    borderRadius: 10,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
   },
 });

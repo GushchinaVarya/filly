@@ -24,6 +24,7 @@ export type FinalVideo = {
   poster: string; // jpg первого кадра для превью
   by: string; // кто сгенерировал
   createdAt: string; // ISO-время генерации
+  trackId?: string; // музыка ролика (id из lib/tracks); нет — без музыки
 };
 
 export type Project = {
@@ -111,6 +112,7 @@ type StoredFinalVideo = {
   posterPath: string;
   by: string;
   createdAt: string;
+  trackId?: string;
 };
 
 type ProjectRow = {
@@ -174,6 +176,7 @@ function rowToProject(row: ProjectRow): Project {
           poster: mediaUrl(fv.posterPath),
           by: fv.by,
           createdAt: fv.createdAt,
+          trackId: fv.trackId,
         }
       : undefined,
   };
@@ -469,6 +472,7 @@ export async function setFinalVideo(
     posterPath,
     by: video.by,
     createdAt: video.createdAt,
+    trackId: video.trackId,
   };
   const { error } = await supabase
     .from('projects')
