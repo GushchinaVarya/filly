@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { clearPushToken } from '@/lib/push';
 import { supabase } from '@/lib/supabase';
 
 // Авторизация через Supabase Auth. Профиль (username) создаётся на сервере
@@ -219,6 +220,8 @@ export async function getUserId(): Promise<string | null> {
 
 export async function logOut(): Promise<void> {
   currentUsername = null;
+  // Отвязываем push-токен, пока сессия ещё действует.
+  await clearPushToken();
   await AsyncStorage.removeItem(REMEMBER_KEY);
   await supabase.auth.signOut();
 }

@@ -187,6 +187,12 @@ export default function ProjectScreen() {
         if (id) {
           getProject(user, id).then((p) => {
             if (!active || !p) return;
+            // Приглашение ещё не принято — проект не открывается, в списке
+            // проектов ждёт карточка Accept / Decline.
+            if (p.pending.includes(user)) {
+              router.replace('/projects');
+              return;
+            }
             applyProject(p);
             // Планируем локальные напоминания на незаполненные отсечки.
             syncProjectReminders(p, user);
@@ -493,7 +499,20 @@ export default function ProjectScreen() {
                     <Text style={styles.ownerBadgeText}>owner</Text>
                   </View>
                 )}
-                {i < project.participants.length - 1 && (
+                {(i < project.participants.length - 1 ||
+                  project.pending.length > 0) && (
+                  <Text style={styles.memberName}>,</Text>
+                )}
+              </View>
+            ))}
+            {/* Приглашённые, ещё не ответившие: без квадратиков в таймлайне. */}
+            {project.pending.map((p, i) => (
+              <View key={p} style={styles.memberNameItem}>
+                <Text style={[styles.memberName, styles.pendingName]}>{p}</Text>
+                <View style={styles.pendingBadge}>
+                  <Text style={styles.pendingBadgeText}>invited</Text>
+                </View>
+                {i < project.pending.length - 1 && (
                   <Text style={styles.memberName}>,</Text>
                 )}
               </View>
@@ -870,6 +889,20 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '600',
     color: palette.blue500,
+  },
+  pendingName: {
+    color: colors.textMuted,
+  },
+  pendingBadge: {
+    backgroundColor: palette.grey200,
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  pendingBadgeText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textMuted,
   },
   banner: {
     flexDirection: 'row',

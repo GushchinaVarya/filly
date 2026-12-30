@@ -1,6 +1,7 @@
 import { File } from 'expo-file-system';
 
 import { getUserId } from '@/lib/auth';
+import { sendPushToUsernames } from '@/lib/push';
 import { mediaUrl, supabase } from '@/lib/supabase';
 
 // Проекты хранятся в Supabase: участники видят общий проект с любых
@@ -32,7 +33,8 @@ export type Project = {
   name: string;
   type: ProjectType;
   owner: string; // создатель проекта
-  participants: string[]; // usernames, owner — первый
+  participants: string[]; // принявшие участие usernames, owner — первый
+  pending: string[]; // приглашённые, ещё не ответившие на приглашение
   date?: string; // день съёмки «YYYY-MM-DD»; нет — считается сегодняшним
   slots: Slot[];
   countdownLabel?: string; // для countdown: «in 2 days»
@@ -97,6 +99,7 @@ function hasTimedSlots(project: Project): boolean {
 type MemberRow = {
   user_id: string;
   position: number;
+  status: 'pending' | 'accepted';
   profiles: { username: string } | null;
 };
 
@@ -134,7 +137,7 @@ const PROJECT_SELECT = `
   id, name, type, date, countdown_label, event_at, slot_labels, slot_offsets,
   final_video,
   owner:profiles!projects_owner_id_fkey (username),
-  project_members (user_id, position, profiles (username)),
+  project_members (user_id, position, status, profiles (username)),
   takes (slot_index, user_id, type, storage_path)
 `;
 
@@ -143,7 +146,14 @@ function rowToProject(row: ProjectRow): Project {
   const idToName = new Map(
     members.map((m) => [m.user_id, m.profiles?.username ?? ''])
   );
+  // Приглашённые, но не принявшие участники в проекте не участвуют:
+  // ни квадратиков в таймлайне, ни учёта в прогрессе — только после accept.
   const participants = members
+    .filter((m) => m.status !== 'pending')
+    .map((m) => m.profiles?.username ?? '')
+    .filter(Boolean);
+  const pending = members
+    .filter((m) => m.status === 'pending')
     .map((m) => m.profiles?.username ?? '')
     .filter(Boolean);
 
@@ -165,6 +175,7 @@ function rowToProject(row: ProjectRow): Project {
     type: row.type,
     owner: row.owner?.username ?? participants[0] ?? '',
     participants,
+    pending,
     date: row.date ?? undefined,
     slots,
     countdownLabel: row.countdown_label ?? undefined,
@@ -209,8 +220,9 @@ export async function getProject(
 // ---------------------------------------------------------------------------
 
 // Общая часть создания проекта: запись проекта, участники, приглашения.
-// Со-авторы видят проект со своих телефонов сразу и получают
-// приглашение-уведомление при следующем входе в приложение.
+// Со-авторы добавляются со статусом pending: в проекте они появятся только
+// после accept. Приглашение уходит push-уведомлением сразу; кому push не
+// дошёл — получит локальное уведомление при следующем входе в приложение.
 async function insertProject(
   opts: { owner: string; name: string; coCreators: string[] },
   fields: Record<string, unknown>
@@ -226,7 +238,7 @@ async function insertProject(
   if (error || !created) throw new Error('Could not create the project');
 
   // username'ы со-авторов -> id профилей
-  let coProfiles: { id: string }[] = [];
+  let coProfiles: { id: string; username: string }[] = [];
   if (opts.coCreators.length > 0) {
     const { data: found } = await supabase
       .from('profiles')
@@ -236,11 +248,12 @@ async function insertProject(
   }
 
   const memberRows = [
-    { project_id: created.id, user_id: userId, position: 0 },
+    { project_id: created.id, user_id: userId, position: 0, status: 'accepted' },
     ...coProfiles.map((p, i) => ({
       project_id: created.id,
       user_id: p.id,
       position: i + 1,
+      status: 'pending',
     })),
   ];
   const { error: memberError } = await supabase
@@ -260,6 +273,24 @@ async function insertProject(
         project_name: opts.name.trim(),
       }))
     );
+
+    // Push приглашённым; доставленные приглашения помечаем, чтобы не
+    // дублировать их локальным уведомлением при входе.
+    const sentTo = await sendPushToUsernames(
+      coProfiles.map((p) => p.username),
+      {
+        title: 'filly',
+        body: `${opts.owner} invites you to create a video together — “${opts.name.trim()}”`,
+        data: { invite: true, projectId: created.id },
+      }
+    );
+    if (sentTo.length > 0) {
+      await supabase
+        .from('invites')
+        .update({ pushed_at: new Date().toISOString() })
+        .eq('project_id', created.id)
+        .in('to_user', sentTo);
+    }
   }
 
   const project = await getProject(opts.owner, created.id);
@@ -367,11 +398,13 @@ export async function createCountdownProject(opts: {
   });
 }
 
-// Забирает (и очищает) недоставленные приглашения пользователя.
+// Забирает (и очищает) приглашения пользователя, до которых push не дошёл:
+// они показываются локальным уведомлением при входе в приложение.
 export async function takeInvites(_username: string): Promise<Invite[]> {
   const { data } = await supabase
     .from('invites')
-    .select('id, project_id, project_name, from_username');
+    .select('id, project_id, project_name, from_username')
+    .is('pushed_at', null);
   if (!data || data.length === 0) return [];
   await supabase
     .from('invites')
@@ -382,6 +415,75 @@ export async function takeInvites(_username: string): Promise<Invite[]> {
     projectName: i.project_name,
     from: i.from_username,
   }));
+}
+
+// ---------------------------------------------------------------------------
+// Приглашения: дедлайн и ответ
+// ---------------------------------------------------------------------------
+
+// До какого момента приглашение можно принять: для my day — последняя
+// временная отсечка, для countdown — момент события. null — без дедлайна
+// (старые countdown-проекты без события).
+export function inviteDeadline(project: Project): Date | null {
+  if (project.type === 'countdown') {
+    return project.eventAt ? new Date(project.eventAt) : null;
+  }
+  return slotDateTime(project, project.slots.length - 1);
+}
+
+export function inviteExpired(project: Project): boolean {
+  const deadline = inviteDeadline(project);
+  return deadline !== null && deadline.getTime() <= Date.now();
+}
+
+export type InviteResponse = 'accepted' | 'declined' | 'expired';
+
+// Ответ на приглашение. Принять можно только до дедлайна; после него (а
+// также при decline) пользователь убирается из проекта. Владельцу уходит
+// push о принятом или отклонённом приглашении.
+export async function respondToInvite(
+  username: string,
+  project: Project,
+  accept: boolean
+): Promise<InviteResponse> {
+  const userId = await getUserId();
+  if (!userId) throw new Error('Not signed in');
+
+  const expired = accept && inviteExpired(project);
+  if (accept && !expired) {
+    const { error } = await supabase
+      .from('project_members')
+      .update({ status: 'accepted' })
+      .eq('project_id', project.id)
+      .eq('user_id', userId);
+    if (error) throw new Error('Could not accept the invite');
+  } else {
+    await supabase
+      .from('project_members')
+      .delete()
+      .eq('project_id', project.id)
+      .eq('user_id', userId);
+  }
+
+  // Недоставленное уведомление-приглашение больше не нужно.
+  await supabase.from('invites').delete().eq('project_id', project.id);
+
+  const result: InviteResponse = expired
+    ? 'expired'
+    : accept
+      ? 'accepted'
+      : 'declined';
+  if (result !== 'expired' && project.owner && project.owner !== username) {
+    await sendPushToUsernames([project.owner], {
+      title: 'filly',
+      body:
+        result === 'accepted'
+          ? `${username} accepted your invitation to “${project.name}”`
+          : `${username} declined your invitation to “${project.name}”`,
+      data: { projectId: project.id },
+    });
+  }
+  return result;
 }
 
 // Загружает локальный файл в хранилище и возвращает путь в бакете.
@@ -552,7 +654,7 @@ export function slotStates(project: Project): SlotState[] {
 }
 
 // «32 min» / «3 h 10 min» / «2 d 5 h» — сколько осталось до момента.
-function formatWait(mins: number): string {
+export function formatWait(mins: number): string {
   if (mins < 60) return `${mins} min`;
   if (mins < 1440) return `${Math.floor(mins / 60)} h ${mins % 60} min`;
   return `${Math.floor(mins / 1440)} d ${Math.floor((mins % 1440) / 60)} h`;
@@ -605,6 +707,8 @@ export function minutesToNextPhoto(
   const now = new Date();
   const today = toISODate(now);
   for (const project of projects) {
+    // Не принятые приглашения не торопят с фото.
+    if (project.pending.includes(username)) continue;
     if (project.type === 'myday') {
       if (project.date && project.date !== today) continue;
     } else if (!hasTimedSlots(project)) {

@@ -1,15 +1,13 @@
 import * as Notifications from 'expo-notifications';
-import {
-  AndroidImportance,
-  IosAuthorizationStatus,
-  SchedulableTriggerInputTypes,
-} from 'expo-notifications';
+import { SchedulableTriggerInputTypes } from 'expo-notifications';
 import { Platform } from 'react-native';
 
 import { Project, slotDateTime, takeInvites } from '@/lib/projects';
+import { CHANNEL_ID, ensurePermission } from '@/lib/push';
 
-// ЛОКАЛЬНЫЕ уведомления: планируются на этом телефоне для вошедшего
-// пользователя. Push на телефоны других участников появится с сервером.
+// Локальные уведомления (напоминания об отсечках и фолбэк для приглашений)
+// планируются на этом телефоне. Push на телефоны других участников — в
+// модуле push.ts.
 
 // Показывать напоминание, даже если приложение открыто.
 Notifications.setNotificationHandler({
@@ -21,39 +19,24 @@ Notifications.setNotificationHandler({
   }),
 });
 
-const CHANNEL_ID = 'photo-reminders';
+// Куда ведёт нажатие на уведомление: приглашение — в список проектов
+// (там карточка Accept/Decline), остальное — на страницу проекта.
+export type NotificationTarget = {
+  projectId?: string;
+  slotIndex?: number;
+  invite?: boolean;
+};
 
-async function ensurePermission(): Promise<boolean> {
-  if (Platform.OS === 'android') {
-    await Notifications.setNotificationChannelAsync(CHANNEL_ID, {
-      name: 'Photo reminders',
-      importance: AndroidImportance.MAX,
-    });
-  }
-  const current = await Notifications.getPermissionsAsync();
-  if (
-    current.granted ||
-    current.ios?.status === IosAuthorizationStatus.PROVISIONAL
-  ) {
-    return true;
-  }
-  const requested = await Notifications.requestPermissionsAsync();
-  return (
-    requested.granted ||
-    requested.ios?.status === IosAuthorizationStatus.PROVISIONAL
-  );
-}
-
-// Вызывает handler при нажатии на напоминание — и для уведомления, с
-// которого приложение было открыто. Возвращает функцию отписки.
+// Вызывает handler при нажатии на уведомление (локальное или push) — и для
+// уведомления, с которого приложение было открыто. Возвращает функцию отписки.
 export function addNotificationTapListener(
-  handler: (projectId: string, slotIndex?: number) => void
+  handler: (target: NotificationTarget) => void
 ): () => void {
   const open = (response: Notifications.NotificationResponse | null) => {
     const data = response?.notification.request.content.data as
-      | { projectId?: string; slotIndex?: number }
+      | NotificationTarget
       | undefined;
-    if (data?.projectId) handler(data.projectId, data.slotIndex);
+    if (data && (data.projectId || data.invite)) handler(data);
   };
   Notifications.getLastNotificationResponseAsync()
     .then(open)
@@ -62,9 +45,9 @@ export function addNotificationTapListener(
   return () => sub.remove();
 }
 
-// Доставляет пользователю накопившиеся приглашения в проекты: push на чужие
-// телефоны пока нет, поэтому уведомление приходит при входе в аккаунт на этом
-// телефоне. Нажатие открывает страницу проекта.
+// Фолбэк-доставка приглашений: если push не дошёл (нет токена, не было сети),
+// уведомление показывается локально при входе в аккаунт на этом телефоне.
+// Нажатие открывает список проектов с карточкой приглашения.
 export async function notifyInvites(username: string): Promise<void> {
   try {
     const allowed = await ensurePermission();
@@ -75,7 +58,7 @@ export async function notifyInvites(username: string): Promise<void> {
         content: {
           title: 'filly',
           body: `${invite.from} invites you to create a video together — “${invite.projectName}”`,
-          data: { projectId: invite.projectId },
+          data: { invite: true, projectId: invite.projectId },
         },
         // null — показать сразу; на Android мгновенный триггер несёт канал.
         trigger: Platform.OS === 'android' ? { channelId: CHANNEL_ID } : null,

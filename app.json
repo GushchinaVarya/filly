@@ -2,7 +2,7 @@
   "expo": {
     "name": "filly",
     "slug": "filly",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "filly",
@@ -47,6 +47,7 @@
         }
       ],
       "expo-sharing",
+      "expo-notifications",
       "expo-video",
       "expo-sqlite",
       [

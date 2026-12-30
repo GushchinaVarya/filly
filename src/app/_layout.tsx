@@ -5,9 +5,14 @@ import { useEffect } from 'react';
 import { addNotificationTapListener } from '@/lib/notifications';
 
 export default function RootLayout() {
-  // Нажатие на напоминание открывает проект и сразу камеру нужной отсечки.
+  // Нажатие на напоминание открывает проект (и сразу камеру нужной отсечки);
+  // приглашение ведёт в список проектов — там карточка Accept / Decline.
   useEffect(() => {
-    return addNotificationTapListener((projectId, slotIndex) => {
+    return addNotificationTapListener(({ projectId, slotIndex, invite }) => {
+      if (invite || !projectId) {
+        router.push('/projects');
+        return;
+      }
       router.push({
         pathname: '/project/[id]',
         params: {

@@ -17,14 +17,19 @@ import { cancelProjectReminders, notifyInvites } from '@/lib/notifications';
 import {
   deleteProject,
   filledCount,
+  formatWait,
   getProjects,
+  inviteDeadline,
+  inviteExpired,
   isReady,
   minutesToNextPhoto,
   previewPhotos,
   Project,
+  respondToInvite,
   statusLine,
   totalCount,
 } from '@/lib/projects';
+import { registerPushToken } from '@/lib/push';
 import { colors, palette } from '@/lib/theme';
 
 const collageColors = [
@@ -89,6 +94,42 @@ export default function ProjectsScreen() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [previews, setPreviews] = useState<Record<string, string[] | null>>({});
   const [nextPhotoText, setNextPhotoText] = useState('');
+  // Дедлайны приглашений считаются при загрузке (рендер должен быть чистым).
+  const [inviteMeta, setInviteMeta] = useState<
+    Record<string, { expired: boolean; minsLeft: number | null }>
+  >({});
+
+  const loadProjects = useCallback(async (user: string) => {
+    const list = await getProjects(user);
+    setProjects(list);
+    // Случайный набор фото для превью — новый при каждом открытии.
+    setPreviews(Object.fromEntries(list.map((p) => [p.id, previewPhotos(p)])));
+    const now = Date.now();
+    setInviteMeta(
+      Object.fromEntries(
+        list.map((p) => {
+          const deadline = inviteDeadline(p);
+          return [
+            p.id,
+            {
+              expired: inviteExpired(p),
+              minsLeft: deadline
+                ? Math.round((deadline.getTime() - now) / 60000)
+                : null,
+            },
+          ];
+        })
+      )
+    );
+    const mins = minutesToNextPhoto(list, user);
+    if (mins === null) {
+      setNextPhotoText('');
+    } else {
+      const time =
+        mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)} h ${mins % 60} min`;
+      setNextPhotoText(` · next photo in ${time}`);
+    }
+  }, []);
 
   // Перезагружаем при каждом возврате на экран: слоты могли заполниться.
   useFocusEffect(
@@ -100,37 +141,49 @@ export default function ProjectsScreen() {
           return;
         }
         if (active) setUsername(user);
-        // Приглашения, созданные, пока пользователь был не в аккаунте.
+        // Push-токен этого телефона — в профиль (для приглашений и ответов).
+        registerPushToken();
+        // Приглашения, до которых push не дошёл, — локальным уведомлением.
         notifyInvites(user);
-        getProjects(user).then((list) => {
-          if (!active) return;
-          setProjects(list);
-          // Случайный набор фото для превью — новый при каждом открытии.
-          setPreviews(
-            Object.fromEntries(list.map((p) => [p.id, previewPhotos(p)]))
-          );
-          const mins = minutesToNextPhoto(list, user);
-          if (mins === null) {
-            setNextPhotoText('');
-          } else {
-            const time =
-              mins < 60
-                ? `${mins} min`
-                : `${Math.floor(mins / 60)} h ${mins % 60} min`;
-            setNextPhotoText(` · next photo in ${time}`);
-          }
-        });
+        loadProjects(user);
       });
       return () => {
         active = false;
       };
-    }, [])
+    }, [loadProjects])
   );
 
-  const activeCount = projects.filter((p) => !isReady(p)).length;
+  // Проекты, куда пользователь приглашён, но ещё не ответил, показываются
+  // карточкой Accept / Decline и не считаются его проектами.
+  const inviteList = username
+    ? projects.filter((p) => p.pending.includes(username))
+    : [];
+  const myProjects = username
+    ? projects.filter((p) => !p.pending.includes(username))
+    : projects;
+
+  const activeCount = myProjects.filter((p) => !isReady(p)).length;
 
   function handleNewProject() {
     router.push('/new-project');
+  }
+
+  async function handleInvite(project: Project, accept: boolean) {
+    if (!username) return;
+    try {
+      const result = await respondToInvite(username, project, accept);
+      if (result === 'expired') {
+        Alert.alert(
+          'Invitation expired',
+          project.type === 'countdown'
+            ? 'The event has already happened, so this invitation can no longer be accepted.'
+            : 'The last photo moment has passed, so this invitation can no longer be accepted.'
+        );
+      }
+    } catch {
+      Alert.alert('Something went wrong', 'Check your connection and try again.');
+    }
+    loadProjects(username);
   }
 
   function handleDelete(project: Project) {
@@ -174,8 +227,65 @@ export default function ProjectsScreen() {
           {activeCount} active{nextPhotoText}
         </Text>
 
+        {inviteList.map((project) => {
+          const { expired, minsLeft } = inviteMeta[project.id] ?? {
+            expired: false,
+            minsLeft: null,
+          };
+          return (
+            <View key={project.id} style={styles.inviteCard}>
+              <Text style={styles.inviteText}>
+                <Text style={styles.inviteFrom}>{project.owner}</Text> invites
+                you to create a video together — “{project.name}”
+              </Text>
+              <View style={styles.inviteMetaRow}>
+                <TypeBadge type={project.type} />
+                {expired ? (
+                  <Text style={styles.inviteExpiredText}>
+                    Invitation expired
+                  </Text>
+                ) : minsLeft !== null && minsLeft > 0 ? (
+                  <Text style={styles.inviteDeadlineText}>
+                    Accept within {formatWait(minsLeft)}
+                  </Text>
+                ) : null}
+              </View>
+              <View style={styles.inviteButtons}>
+                {!expired && (
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.inviteButton,
+                      styles.inviteAccept,
+                      pressed && { opacity: 0.8 },
+                    ]}
+                    onPress={() => handleInvite(project, true)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Accept invitation to ${project.name}`}
+                  >
+                    <Text style={styles.inviteAcceptText}>Accept</Text>
+                  </Pressable>
+                )}
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.inviteButton,
+                    styles.inviteDecline,
+                    pressed && { opacity: 0.8 },
+                  ]}
+                  onPress={() => handleInvite(project, false)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Decline invitation to ${project.name}`}
+                >
+                  <Text style={styles.inviteDeclineText}>
+                    {expired ? 'Dismiss' : 'Decline'}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          );
+        })}
+
         <View style={styles.grid}>
-          {projects.map((project) => (
+          {myProjects.map((project) => (
             <Pressable
               key={project.id}
               style={({ pressed }) => [styles.card, pressed && { opacity: 0.85 }]}
@@ -221,6 +331,65 @@ const styles = StyleSheet.create({
     marginTop: 6,
     fontSize: 14,
     color: colors.textMuted,
+  },
+  inviteCard: {
+    marginTop: 20,
+    backgroundColor: '#F9EDD8',
+    borderRadius: 16,
+    padding: 16,
+  },
+  inviteText: {
+    fontSize: 15,
+    color: colors.text,
+    lineHeight: 21,
+  },
+  inviteFrom: {
+    fontWeight: '700',
+  },
+  inviteMetaRow: {
+    marginTop: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  inviteDeadlineText: {
+    fontSize: 13,
+    color: palette.ochre500,
+    fontWeight: '500',
+  },
+  inviteExpiredText: {
+    fontSize: 13,
+    color: colors.textMuted,
+    fontWeight: '500',
+  },
+  inviteButtons: {
+    marginTop: 14,
+    flexDirection: 'row',
+    gap: 10,
+  },
+  inviteButton: {
+    flex: 1,
+    borderRadius: 22,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  inviteAccept: {
+    backgroundColor: palette.blue500,
+  },
+  inviteAcceptText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#fff',
+  },
+  inviteDecline: {
+    backgroundColor: 'transparent',
+    borderWidth: 1.5,
+    borderColor: palette.ochre500,
+  },
+  inviteDeclineText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: palette.ochre500,
   },
   grid: {
     marginTop: 24,
