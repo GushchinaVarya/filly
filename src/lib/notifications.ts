@@ -25,6 +25,9 @@ export type NotificationTarget = {
   projectId?: string;
   slotIndex?: number;
   invite?: boolean;
+  // реакция или комментарий: какое фото открыть (отсечка и автор фото)
+  photoSlot?: number;
+  photoUser?: string;
 };
 
 // Вызывает handler при нажатии на уведомление (локальное или push) — и для

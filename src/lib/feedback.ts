@@ -1,4 +1,5 @@
-import { getUserId } from '@/lib/auth';
+import { getSession, getUserId } from '@/lib/auth';
+import { sendPushToUsernames } from '@/lib/push';
 import { supabase } from '@/lib/supabase';
 
 // Реакции и комментарии к фото проекта. Оставлять и видеть их могут только
@@ -110,9 +111,32 @@ export async function getProjectFeedback(projectId: string): Promise<ProjectFeed
   return result;
 }
 
+// Push автору фото о новой реакции или комментарии. Себе не шлём.
+// Нажатие на уведомление откроет это фото в проекте.
+async function notifyPhotoAuthor(
+  projectId: string,
+  projectName: string,
+  slotIndex: number,
+  takeUser: string,
+  body: (me: string) => string
+): Promise<void> {
+  try {
+    const me = await getSession();
+    if (!me || me.toLowerCase() === takeUser.toLowerCase()) return;
+    await sendPushToUsernames([takeUser], {
+      title: projectName,
+      body: body(me),
+      data: { projectId, photoSlot: slotIndex, photoUser: takeUser },
+    });
+  } catch {
+    // push — бонус, реакция или комментарий уже сохранены
+  }
+}
+
 // Ставит реакцию на фото (заменяет прежнюю); null — снимает реакцию.
 export async function setReaction(
   projectId: string,
+  projectName: string,
   slotIndex: number,
   takeUser: string,
   emoji: Reaction | null
@@ -132,11 +156,16 @@ export async function setReaction(
   const { error } = await supabase
     .from('take_reactions')
     .upsert({ ...match, emoji, created_at: new Date().toISOString() });
-  return !error;
+  if (error) return false;
+  notifyPhotoAuthor(projectId, projectName, slotIndex, takeUser, (me) =>
+    `${me} reacted ${emoji} to your photo`
+  );
+  return true;
 }
 
 export async function addComment(
   projectId: string,
+  projectName: string,
   slotIndex: number,
   takeUser: string,
   body: string
@@ -152,7 +181,11 @@ export async function addComment(
     user_id: me,
     body: text,
   });
-  return !error;
+  if (error) return false;
+  notifyPhotoAuthor(projectId, projectName, slotIndex, takeUser, (me) =>
+    `${me} commented on your photo: “${text}”`
+  );
+  return true;
 }
 
 // Удалить можно только свой комментарий (проверяет сервер).
