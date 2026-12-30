@@ -85,13 +85,18 @@ const avatarBg = [palette.blue100, palette.ochre100, '#D9C6A8'];
 const avatarFg = [palette.blue500, palette.ochre500, palette.ochre500];
 
 export default function ProjectScreen() {
-  const { id, shot } = useLocalSearchParams<{ id: string; shot?: string }>();
+  const { id, shot, photo } = useLocalSearchParams<{
+    id: string;
+    shot?: string;
+    photo?: string; // «отсечка:автор» — открыть фото из push о реакции/комментарии
+  }>();
   const [username, setUsername] = useState<string | null>(null);
   const [project, setProject] = useState<Project | null>(null);
   const [states, setStates] = useState<SlotState[]>([]);
   const [banner, setBanner] = useState('');
   // Чтобы камера из уведомления не открывалась повторно на том же экране.
   const handledShot = useRef<string | null>(null);
+  const handledPhoto = useRef<string | null>(null);
 
   // Полноэкранный просмотр фото: чьё фото и из какой отсечки открыто.
   // draft — выбранное на замену фото, ещё не сохранённое в проект.
@@ -136,7 +141,7 @@ export default function ProjectScreen() {
         else delete reactions[username];
         return { ...f, [key]: { ...cur, reactions } };
       });
-      const ok = await setReaction(project.id, slotIndex, takeUser, emoji);
+      const ok = await setReaction(project.id, project.name, slotIndex, takeUser, emoji);
       if (!ok) Alert.alert('Could not save reaction', 'Check your connection and try again.');
       reloadFeedback(project.id);
     },
@@ -146,7 +151,7 @@ export default function ProjectScreen() {
   const comment = useCallback(
     async (slotIndex: number, takeUser: string, text: string) => {
       if (!project) return false;
-      const ok = await addComment(project.id, slotIndex, takeUser, text);
+      const ok = await addComment(project.id, project.name, slotIndex, takeUser, text);
       if (ok) await reloadFeedback(project.id);
       return ok;
     },
@@ -231,38 +236,61 @@ export default function ProjectScreen() {
     [savePhoto]
   );
 
-  // Заглушка «был занят»: для какой отсечки открыт выбор, и какой кадр
-  // сейчас отрисован вне экрана для съёмки view-shot'ом.
-  const [busySlot, setBusySlot] = useState<number | null>(null);
+  // Заглушка «был занят»: для какой отсечки открыт выбор и что с ней
+  // делать (add — сразу сохранить в пустую отсечку, replace — показать
+  // черновиком в просмотрщике), и какой кадр сейчас отрисован вне экрана
+  // для съёмки view-shot'ом.
+  const [busy, setBusy] = useState<{ slot: number; mode: 'add' | 'replace' } | null>(
+    null
+  );
   const [busySaving, setBusySaving] = useState(false);
   const [busyEmoji, setBusyEmoji] = useState<string | null>(null);
   const busyFrameRef = useRef<ComponentRef<typeof View>>(null);
 
-  // Рисует чёрный кадр с эмодзи, снимает его в JPEG и сохраняет в отсечку
-  // как обычное фото (в галерею телефона не попадает).
-  async function saveBusyPlaceholder(placeholder: BusyPlaceholder) {
-    if (busySlot === null || !project || !username) return;
+  // Рисует чёрный кадр с эмодзи и снимает его в JPEG
+  // (в галерею телефона заглушка не попадает).
+  async function renderBusyPlaceholder(emoji: string): Promise<string> {
+    setBusyEmoji(emoji);
+    // Даём кадру отрисоваться перед съёмкой.
+    await new Promise((r) => setTimeout(r, 120));
+    const frame = await captureRef(busyFrameRef, {
+      format: 'jpg',
+      quality: 0.9,
+      width: PLACEHOLDER_PX_W,
+      height: PLACEHOLDER_PX_H,
+      result: 'tmpfile',
+    });
+    return frame.startsWith('file://') ? frame : `file://${frame}`;
+  }
+
+  async function pickBusyPlaceholder(placeholder: BusyPlaceholder) {
+    if (busy === null || !project || !username) return;
     setBusySaving(true);
     try {
-      setBusyEmoji(placeholder.emoji);
-      // Даём кадру отрисоваться перед съёмкой.
-      await new Promise((r) => setTimeout(r, 120));
-      const frame = await captureRef(busyFrameRef, {
-        format: 'jpg',
-        quality: 0.9,
-        width: PLACEHOLDER_PX_W,
-        height: PLACEHOLDER_PX_H,
-        result: 'tmpfile',
-      });
-      const uri = frame.startsWith('file://') ? frame : `file://${frame}`;
-      setBusySlot(null);
-      await savePhoto(project, username, busySlot, uri);
+      const uri = await renderBusyPlaceholder(placeholder.emoji);
+      setBusy(null);
+      if (busy.mode === 'replace') {
+        setViewer((v) => (v ? { ...v, draft: uri } : v));
+      } else {
+        await savePhoto(project, username, busy.slot, uri);
+      }
     } catch {
-      Alert.alert('Could not save placeholder', 'Please try again.');
+      Alert.alert('Could not create placeholder', 'Please try again.');
     } finally {
       setBusyEmoji(null);
       setBusySaving(false);
     }
+  }
+
+  // Замена своего фото в просмотрщике: из фотоплёнки или заглушкой.
+  function changePhoto() {
+    if (!viewer) return;
+    const slot = viewer.slot;
+    Alert.alert('Change photo', undefined, [
+      { text: 'Choose from library', onPress: pickDraft },
+      { text: 'I was busy', onPress: () => setBusy({ slot, mode: 'replace' }) },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
   }
 
   // Спрашивает, откуда взять фото: снять сейчас, выбрать из фотоплёнки
@@ -275,7 +303,7 @@ export default function ProjectScreen() {
           text: 'Choose from library',
           onPress: () => pickFromLibrary(proj, user, slotIndex),
         },
-        { text: 'I was busy', onPress: () => setBusySlot(slotIndex) },
+        { text: 'I was busy', onPress: () => setBusy({ slot: slotIndex, mode: 'add' }) },
         { text: 'Cancel', style: 'cancel' },
       ]);
     },
@@ -305,6 +333,18 @@ export default function ProjectScreen() {
             // Планируем локальные напоминания на незаполненные отсечки.
             syncProjectReminders(p, user);
 
+            // Push о реакции или комментарии — открываем это фото.
+            const photoKeyParam = `${id}:${photo ?? ''}`;
+            if (photo && handledPhoto.current !== photoKeyParam) {
+              handledPhoto.current = photoKeyParam;
+              const sep = photo.indexOf(':');
+              const slotIdx = parseInt(photo.slice(0, sep), 10);
+              const author = photo.slice(sep + 1);
+              if (p.slots[slotIdx]?.takes[author]?.uri) {
+                setViewer({ slot: slotIdx, user: author });
+              }
+            }
+
             // Пришли из уведомления — сразу открываем камеру нужной отсечки.
             const shotKey = `${id}:${shot ?? ''}`;
             if (shot !== undefined && handledShot.current !== shotKey) {
@@ -325,7 +365,7 @@ export default function ProjectScreen() {
       return () => {
         active = false;
       };
-    }, [id, shot, applyProject, takePhoto, reloadFeedback])
+    }, [id, shot, photo, applyProject, takePhoto, reloadFeedback])
   );
 
   // Отрисовывает кадр slideIndex и ждёт, пока его фото загрузятся.
@@ -547,6 +587,29 @@ export default function ProjectScreen() {
   }
 
   const ready = isReady(project);
+
+  // Выбор заглушки и её кадр для съёмки: рисуются поверх того, что сейчас
+  // на экране — таймлайна или открытого просмотрщика фото.
+  const busyUi = (
+    <>
+      <BusyPlaceholderPicker
+        visible={busy !== null}
+        title={
+          busy !== null
+            ? `Busy at ${slotTimeLabel(project, busy.slot, username).title}?`
+            : ''
+        }
+        saving={busySaving}
+        onPick={pickBusyPlaceholder}
+        onClose={() => setBusy(null)}
+      />
+      {busyEmoji !== null && (
+        <View style={styles.captureHost} pointerEvents="none">
+          <PlaceholderFrame ref={busyFrameRef} emoji={busyEmoji} />
+        </View>
+      )}
+    </>
+  );
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -869,7 +932,7 @@ export default function ProjectScreen() {
                   {mine && username ? (
                     <View style={styles.viewerActions}>
                       <Pressable
-                        onPress={pickDraft}
+                        onPress={changePhoto}
                         style={({ pressed }) => [
                           styles.viewerChangeButton,
                           pressed && { opacity: 0.8 },
@@ -917,27 +980,13 @@ export default function ProjectScreen() {
                 </SafeAreaView>
                 </KeyboardAvoidingView>
               </View>
+              {/* Выбор заглушки поверх просмотрщика — внутри его Modal. */}
+              {busyUi}
             </Modal>
           );
         })()}
 
-      <BusyPlaceholderPicker
-        visible={busySlot !== null}
-        title={
-          busySlot !== null
-            ? `Busy at ${slotTimeLabel(project, busySlot, username).title}?`
-            : ''
-        }
-        saving={busySaving}
-        onPick={saveBusyPlaceholder}
-        onClose={() => setBusySlot(null)}
-      />
-
-      {busyEmoji !== null && (
-        <View style={styles.captureHost} pointerEvents="none">
-          <PlaceholderFrame ref={busyFrameRef} emoji={busyEmoji} />
-        </View>
-      )}
+      {viewer === null && busyUi}
 
       {slideIndex !== null && (
         <View style={styles.captureHost} pointerEvents="none">
