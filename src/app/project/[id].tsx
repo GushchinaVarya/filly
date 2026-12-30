@@ -21,6 +21,13 @@ import { captureRef } from 'react-native-view-shot';
 import VideoEncoder from '../../../modules/video-encoder';
 
 import { AppHeader } from '@/components/app-header';
+import {
+  BusyPlaceholder,
+  BusyPlaceholderPicker,
+  PLACEHOLDER_PX_H,
+  PLACEHOLDER_PX_W,
+  PlaceholderFrame,
+} from '@/components/busy-placeholder';
 import { PrimaryButton } from '@/components/auth-ui';
 import { PhotoFeedbackPanel } from '@/components/photo-feedback';
 import { getSession } from '@/lib/auth';
@@ -224,7 +231,42 @@ export default function ProjectScreen() {
     [savePhoto]
   );
 
-  // Спрашивает, откуда взять фото: снять сейчас или выбрать из фотоплёнки.
+  // Заглушка «был занят»: для какой отсечки открыт выбор, и какой кадр
+  // сейчас отрисован вне экрана для съёмки view-shot'ом.
+  const [busySlot, setBusySlot] = useState<number | null>(null);
+  const [busySaving, setBusySaving] = useState(false);
+  const [busyEmoji, setBusyEmoji] = useState<string | null>(null);
+  const busyFrameRef = useRef<ComponentRef<typeof View>>(null);
+
+  // Рисует чёрный кадр с эмодзи, снимает его в JPEG и сохраняет в отсечку
+  // как обычное фото (в галерею телефона не попадает).
+  async function saveBusyPlaceholder(placeholder: BusyPlaceholder) {
+    if (busySlot === null || !project || !username) return;
+    setBusySaving(true);
+    try {
+      setBusyEmoji(placeholder.emoji);
+      // Даём кадру отрисоваться перед съёмкой.
+      await new Promise((r) => setTimeout(r, 120));
+      const frame = await captureRef(busyFrameRef, {
+        format: 'jpg',
+        quality: 0.9,
+        width: PLACEHOLDER_PX_W,
+        height: PLACEHOLDER_PX_H,
+        result: 'tmpfile',
+      });
+      const uri = frame.startsWith('file://') ? frame : `file://${frame}`;
+      setBusySlot(null);
+      await savePhoto(project, username, busySlot, uri);
+    } catch {
+      Alert.alert('Could not save placeholder', 'Please try again.');
+    } finally {
+      setBusyEmoji(null);
+      setBusySaving(false);
+    }
+  }
+
+  // Спрашивает, откуда взять фото: снять сейчас, выбрать из фотоплёнки
+  // или поставить заглушку, если был занят.
   const addPhoto = useCallback(
     (proj: Project, user: string, slotIndex: number) => {
       Alert.alert(`Photo for ${slotTimeLabel(proj, slotIndex, user).title}`, undefined, [
@@ -233,6 +275,7 @@ export default function ProjectScreen() {
           text: 'Choose from library',
           onPress: () => pickFromLibrary(proj, user, slotIndex),
         },
+        { text: 'I was busy', onPress: () => setBusySlot(slotIndex) },
         { text: 'Cancel', style: 'cancel' },
       ]);
     },
@@ -877,6 +920,24 @@ export default function ProjectScreen() {
             </Modal>
           );
         })()}
+
+      <BusyPlaceholderPicker
+        visible={busySlot !== null}
+        title={
+          busySlot !== null
+            ? `Busy at ${slotTimeLabel(project, busySlot, username).title}?`
+            : ''
+        }
+        saving={busySaving}
+        onPick={saveBusyPlaceholder}
+        onClose={() => setBusySlot(null)}
+      />
+
+      {busyEmoji !== null && (
+        <View style={styles.captureHost} pointerEvents="none">
+          <PlaceholderFrame ref={busyFrameRef} emoji={busyEmoji} />
+        </View>
+      )}
 
       {slideIndex !== null && (
         <View style={styles.captureHost} pointerEvents="none">
