@@ -67,6 +67,40 @@ create table if not exists public.takes (
   primary key (project_id, slot_index, user_id)
 );
 
+-- Реакции на фото участника: один эмодзи от каждого участника на снимок
+-- (повторный выбор заменяет реакцию). Строка удаляется вместе со снимком.
+create table if not exists public.take_reactions (
+  project_id uuid not null,
+  slot_index int not null,
+  take_user_id uuid not null, -- автор фото
+  user_id uuid not null,      -- кто поставил реакцию
+  emoji text not null check (emoji in ('😍', '😀', '😢', '👍', '❤️')),
+  created_at timestamptz not null default now(),
+  primary key (project_id, slot_index, take_user_id, user_id),
+  constraint take_reactions_take_fkey foreign key (project_id, slot_index, take_user_id)
+    references public.takes (project_id, slot_index, user_id) on delete cascade,
+  constraint take_reactions_user_fkey foreign key (user_id)
+    references public.profiles (id) on delete cascade
+);
+
+-- Комментарии к фото участника, до 256 символов.
+create table if not exists public.take_comments (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null,
+  slot_index int not null,
+  take_user_id uuid not null, -- автор фото
+  user_id uuid not null,      -- автор комментария
+  body text not null check (char_length(btrim(body)) between 1 and 256),
+  created_at timestamptz not null default now(),
+  constraint take_comments_take_fkey foreign key (project_id, slot_index, take_user_id)
+    references public.takes (project_id, slot_index, user_id) on delete cascade,
+  constraint take_comments_user_fkey foreign key (user_id)
+    references public.profiles (id) on delete cascade
+);
+
+create index if not exists take_comments_project_idx
+  on public.take_comments (project_id, created_at);
+
 -- Очередь уведомлений-приглашений: pushed_at заполняется, когда push ушёл
 -- на телефон адресата; строки без pushed_at доставляются локальным
 -- уведомлением при входе (и удаляются). Статус самого приглашения живёт
@@ -165,6 +199,8 @@ grant select, insert, update, delete on public.projects to authenticated;
 grant select, insert, update, delete on public.project_members to authenticated;
 grant select, insert, update, delete on public.takes to authenticated;
 grant select, insert, update, delete on public.invites to authenticated;
+grant select, insert, update, delete on public.take_reactions to authenticated;
+grant select, insert, delete on public.take_comments to authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Row Level Security
@@ -175,6 +211,8 @@ alter table public.projects enable row level security;
 alter table public.project_members enable row level security;
 alter table public.takes enable row level security;
 alter table public.invites enable row level security;
+alter table public.take_reactions enable row level security;
+alter table public.take_comments enable row level security;
 
 -- Профили видны всем вошедшим: нужны для поиска со-авторов.
 drop policy if exists "profiles select" on public.profiles;
@@ -245,6 +283,40 @@ create policy "takes update" on public.takes
 
 drop policy if exists "takes delete" on public.takes;
 create policy "takes delete" on public.takes
+  for delete to authenticated using (user_id = auth.uid());
+
+-- Реакции и комментарии: видят и оставляют только принявшие участники
+-- проекта (не приглашённые и не посторонние); каждый правит только свои.
+drop policy if exists "reactions select" on public.take_reactions;
+create policy "reactions select" on public.take_reactions
+  for select to authenticated using (public.is_member(project_id));
+
+drop policy if exists "reactions insert" on public.take_reactions;
+create policy "reactions insert" on public.take_reactions
+  for insert to authenticated
+  with check (user_id = auth.uid() and public.is_member(project_id));
+
+drop policy if exists "reactions update" on public.take_reactions;
+create policy "reactions update" on public.take_reactions
+  for update to authenticated
+  using (user_id = auth.uid() and public.is_member(project_id))
+  with check (user_id = auth.uid() and public.is_member(project_id));
+
+drop policy if exists "reactions delete" on public.take_reactions;
+create policy "reactions delete" on public.take_reactions
+  for delete to authenticated using (user_id = auth.uid());
+
+drop policy if exists "comments select" on public.take_comments;
+create policy "comments select" on public.take_comments
+  for select to authenticated using (public.is_member(project_id));
+
+drop policy if exists "comments insert" on public.take_comments;
+create policy "comments insert" on public.take_comments
+  for insert to authenticated
+  with check (user_id = auth.uid() and public.is_member(project_id));
+
+drop policy if exists "comments delete" on public.take_comments;
+create policy "comments delete" on public.take_comments
   for delete to authenticated using (user_id = auth.uid());
 
 -- Приглашения: создаёт владелец проекта, читает и удаляет адресат.

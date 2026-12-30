@@ -6,7 +6,9 @@ import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { ComponentRef, useCallback, useRef, useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,7 +22,18 @@ import VideoEncoder from '../../../modules/video-encoder';
 
 import { AppHeader } from '@/components/app-header';
 import { PrimaryButton } from '@/components/auth-ui';
+import { PhotoFeedbackPanel } from '@/components/photo-feedback';
 import { getSession } from '@/lib/auth';
+import {
+  addComment,
+  deleteComment,
+  EMPTY_FEEDBACK,
+  getProjectFeedback,
+  photoKey,
+  ProjectFeedback,
+  Reaction,
+  setReaction,
+} from '@/lib/feedback';
 import { cancelProjectReminders, syncProjectReminders } from '@/lib/notifications';
 import {
   bannerText,
@@ -92,6 +105,56 @@ export default function ProjectScreen() {
     const uri = result.assets[0].uri;
     setViewer((v) => (v ? { ...v, draft: uri } : v));
   }, []);
+
+  // Реакции и комментарии к фото проекта: ключ — photoKey(отсечка, автор).
+  const [feedback, setFeedback] = useState<ProjectFeedback>({});
+
+  const reloadFeedback = useCallback(async (projectId: string) => {
+    try {
+      setFeedback(await getProjectFeedback(projectId));
+    } catch {
+      // без сети просто остаются прежние данные
+    }
+  }, []);
+
+  // Своя реакция появляется сразу, затем сверяемся с сервером.
+  const react = useCallback(
+    async (slotIndex: number, takeUser: string, emoji: Reaction | null) => {
+      if (!project || !username) return;
+      const key = photoKey(slotIndex, takeUser);
+      setFeedback((f) => {
+        const cur = f[key] ?? EMPTY_FEEDBACK;
+        const reactions = { ...cur.reactions };
+        if (emoji) reactions[username] = emoji;
+        else delete reactions[username];
+        return { ...f, [key]: { ...cur, reactions } };
+      });
+      const ok = await setReaction(project.id, slotIndex, takeUser, emoji);
+      if (!ok) Alert.alert('Could not save reaction', 'Check your connection and try again.');
+      reloadFeedback(project.id);
+    },
+    [project, username, reloadFeedback]
+  );
+
+  const comment = useCallback(
+    async (slotIndex: number, takeUser: string, text: string) => {
+      if (!project) return false;
+      const ok = await addComment(project.id, slotIndex, takeUser, text);
+      if (ok) await reloadFeedback(project.id);
+      return ok;
+    },
+    [project, reloadFeedback]
+  );
+
+  const removeComment = useCallback(
+    async (id: string) => {
+      if (!project) return;
+      const ok = await deleteComment(id);
+      if (!ok) Alert.alert('Could not delete comment', 'Check your connection and try again.');
+      reloadFeedback(project.id);
+    },
+    [project, reloadFeedback]
+  );
 
   // Генерация видео: какой кадр сейчас отрисован для съёмки view-shot'ом.
   const [generating, setGenerating] = useState(false);
@@ -195,6 +258,7 @@ export default function ProjectScreen() {
               return;
             }
             applyProject(p);
+            reloadFeedback(p.id);
             // Планируем локальные напоминания на незаполненные отсечки.
             syncProjectReminders(p, user);
 
@@ -218,7 +282,7 @@ export default function ProjectScreen() {
       return () => {
         active = false;
       };
-    }, [id, shot, applyProject, takePhoto])
+    }, [id, shot, applyProject, takePhoto, reloadFeedback])
   );
 
   // Отрисовывает кадр slideIndex и ждёт, пока его фото загрузятся.
@@ -567,7 +631,10 @@ export default function ProjectScreen() {
                             // Любое фото открывается на весь экран; своё там же
                             // можно заменить из фотоплёнки.
                             <Pressable
-                              onPress={() => setViewer({ slot: i, user: p })}
+                              onPress={() => {
+                                setViewer({ slot: i, user: p });
+                                reloadFeedback(project.id);
+                              }}
                               style={({ pressed }) => [pressed && { opacity: 0.7 }]}
                               accessibilityRole="button"
                               accessibilityLabel={`View photo by ${p} for ${slot.label}`}
@@ -577,6 +644,7 @@ export default function ProjectScreen() {
                                 style={styles.tile}
                                 contentFit="cover"
                               />
+                              <FeedbackBadge fb={feedback[photoKey(i, p)]} />
                             </Pressable>
                           ) : take ? (
                             <View
@@ -702,6 +770,10 @@ export default function ProjectScreen() {
               onRequestClose={closeViewer}
             >
               <View style={styles.viewerBackdrop}>
+                <KeyboardAvoidingView
+                  style={{ flex: 1 }}
+                  behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+                >
                 <SafeAreaView style={styles.viewerSafe}>
                   <View style={styles.viewerHeader}>
                     <View style={styles.viewerTitleWrap}>
@@ -739,6 +811,17 @@ export default function ProjectScreen() {
                     style={styles.viewerImage}
                     contentFit="contain"
                   />
+
+                  {/* Реакции и комментарии — у сохранённого фото, не у черновика. */}
+                  {viewer.draft == null && username && (
+                    <PhotoFeedbackPanel
+                      feedback={feedback[photoKey(viewer.slot, viewer.user)] ?? EMPTY_FEEDBACK}
+                      username={username}
+                      onReact={(emoji) => react(viewer.slot, viewer.user, emoji)}
+                      onComment={(text) => comment(viewer.slot, viewer.user, text)}
+                      onDeleteComment={removeComment}
+                    />
+                  )}
 
                   {mine && username ? (
                     <View style={styles.viewerActions}>
@@ -789,6 +872,7 @@ export default function ProjectScreen() {
                     <View style={styles.viewerChangeSpacer} />
                   )}
                 </SafeAreaView>
+                </KeyboardAvoidingView>
               </View>
             </Modal>
           );
@@ -812,7 +896,54 @@ export default function ProjectScreen() {
   );
 }
 
+// Значок на превью фото: реакции (до двух разных эмодзи) и число комментариев.
+function FeedbackBadge({ fb }: { fb?: { reactions: Record<string, string>; comments: unknown[] } }) {
+  if (!fb) return null;
+  const emojis = [...new Set(Object.values(fb.reactions))].slice(0, 2);
+  const reactionCount = Object.keys(fb.reactions).length;
+  const commentCount = fb.comments.length;
+  if (reactionCount === 0 && commentCount === 0) return null;
+  return (
+    <View style={styles.feedbackBadge} pointerEvents="none">
+      {reactionCount > 0 && (
+        <Text style={styles.feedbackBadgeText}>
+          {emojis.join('')}
+          {reactionCount > 1 ? reactionCount : ''}
+        </Text>
+      )}
+      {commentCount > 0 && (
+        <>
+          <Ionicons name="chatbubble" size={9} color={colors.text} />
+          <Text style={styles.feedbackBadgeText}>{commentCount}</Text>
+        </>
+      )}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
+  feedbackBadge: {
+    position: 'absolute',
+    right: -4,
+    bottom: -4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    backgroundColor: '#fff',
+    borderRadius: 9,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    shadowColor: '#000',
+    shadowOpacity: 0.15,
+    shadowRadius: 2,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 2,
+  },
+  feedbackBadgeText: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: colors.text,
+  },
   safe: {
     flex: 1,
     backgroundColor: colors.background,
