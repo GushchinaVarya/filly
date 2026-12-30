@@ -29,6 +29,9 @@ export async function signUp(
   const mail = email.trim().toLowerCase();
   if (!isValidEmail(mail)) return { ok: false, error: 'Enter a valid email address' };
   if (!name) return { ok: false, error: 'Username cannot be empty' };
+  if (name.includes('@')) {
+    return { ok: false, error: 'Username cannot contain "@" — pick a name, not an email' };
+  }
 
   try {
     const { data: taken, error: rpcError } = await supabase.rpc('username_taken', {

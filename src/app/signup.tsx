@@ -76,6 +76,7 @@ export default function SignupScreen() {
             if (error) setError('');
           }}
           placeholder="e.g. My_name"
+          autoComplete="username"
           hasError={!!error}
         />
 
