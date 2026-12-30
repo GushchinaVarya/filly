@@ -32,6 +32,7 @@ import {
   setFinalVideo,
   slotStates,
   SlotState,
+  slotTimeLabel,
 } from '@/lib/projects';
 import { colors, palette } from '@/lib/theme';
 import { randomTrack, trackFileUri } from '@/lib/tracks';
@@ -163,7 +164,7 @@ export default function ProjectScreen() {
   // Спрашивает, откуда взять фото: снять сейчас или выбрать из фотоплёнки.
   const addPhoto = useCallback(
     (proj: Project, user: string, slotIndex: number) => {
-      Alert.alert(`Photo for ${proj.slots[slotIndex].label}`, undefined, [
+      Alert.alert(`Photo for ${slotTimeLabel(proj, slotIndex, user).title}`, undefined, [
         { text: 'Take photo', onPress: () => takePhoto(proj, user, slotIndex) },
         {
           text: 'Choose from library',
@@ -530,6 +531,7 @@ export default function ProjectScreen() {
         <View style={styles.timeline}>
           {project.slots.map((slot, i) => {
             const state = states[i] ?? 'future';
+            const time = slotTimeLabel(project, i, username);
             return (
               <View key={`${i}-${slot.label}`} style={styles.slotRow}>
                 <View style={styles.railColumn}>
@@ -551,7 +553,10 @@ export default function ProjectScreen() {
                 </View>
 
                 <View style={styles.slotBody}>
-                  <Text style={styles.slotLabel}>{slot.label}</Text>
+                  <Text style={styles.slotLabel}>{time.title}</Text>
+                  {time.local && (
+                    <Text style={styles.slotLocalTime}>{time.local}</Text>
+                  )}
                   <View style={styles.tilesRow}>
                     {project.participants.map((p, pi) => {
                       const take = slot.takes[p];
@@ -700,7 +705,9 @@ export default function ProjectScreen() {
                 <SafeAreaView style={styles.viewerSafe}>
                   <View style={styles.viewerHeader}>
                     <View style={styles.viewerTitleWrap}>
-                      <Text style={styles.viewerTitle}>{slot.label}</Text>
+                      <Text style={styles.viewerTitle}>
+                        {slotTimeLabel(project, viewer.slot, username).title}
+                      </Text>
                       <Text
                         style={[
                           styles.viewerSubtitle,
@@ -952,6 +959,13 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: colors.text,
     marginBottom: 10,
+  },
+  // Местное время зрителя под временем создателя (синхронный my day).
+  slotLocalTime: {
+    marginTop: -8,
+    marginBottom: 10,
+    fontSize: 14,
+    color: colors.textMuted,
   },
   tilesRow: {
     flexDirection: 'row',

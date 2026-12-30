@@ -26,6 +26,8 @@ create table if not exists public.projects (
   type text not null default 'myday' check (type in ('myday', 'countdown')),
   owner_id uuid not null references public.profiles (id),
   date date,
+  time_zone text,             -- my day: IANA-пояс создателя, если отсечки
+                              -- синхронны по его часам; null — у каждого свои
   countdown_label text,
   event_at timestamptz,       -- countdown: момент события
   slot_labels jsonb not null, -- ["9:00", ...] или ["5 days before", ...]
@@ -37,6 +39,8 @@ create table if not exists public.projects (
 -- Для баз, созданных до появления countdown-проектов.
 alter table public.projects add column if not exists event_at timestamptz;
 alter table public.projects add column if not exists slot_offsets jsonb;
+-- Для баз, созданных до синхронизации по поясу создателя.
+alter table public.projects add column if not exists time_zone text;
 
 create table if not exists public.project_members (
   project_id uuid not null references public.projects (id) on delete cascade,

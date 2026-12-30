@@ -23,10 +23,12 @@ import {
   CountdownUnit,
   createCountdownProject,
   createProject,
+  deviceTimeZone,
   formatDay,
   markLabel,
   MAX_COUNTDOWN_MARKS,
   ProjectType,
+  timeZoneCity,
   toISODate,
 } from '@/lib/projects';
 import { palette } from '@/lib/theme';
@@ -359,6 +361,44 @@ function MilestoneEditor({
   );
 }
 
+// Вариант синхронизации по часовым поясам: карточка с радиокнопкой.
+function ZoneOption({
+  selected,
+  onPress,
+  title,
+  description,
+}: {
+  selected: boolean;
+  onPress: () => void;
+  title: string;
+  description: string;
+}) {
+  return (
+    <Pressable
+      style={({ pressed }) => [
+        styles.typeCard,
+        styles.zoneCard,
+        selected && styles.typeCardSelected,
+        pressed && { opacity: 0.7 },
+      ]}
+      onPress={onPress}
+      accessibilityRole="radio"
+      accessibilityState={{ selected }}
+      accessibilityLabel={title}
+    >
+      <Ionicons
+        name={selected ? 'radio-button-on' : 'radio-button-off'}
+        size={22}
+        color={selected ? palette.blue500 : palette.grey200}
+      />
+      <View style={styles.typeTextWrap}>
+        <Text style={styles.zoneTitle}>{title}</Text>
+        <Text style={styles.typeDescription}>{description}</Text>
+      </View>
+    </Pressable>
+  );
+}
+
 export default function NewProjectScreen() {
   const [username, setUsername] = useState<string | null>(null);
   const [step, setStep] = useState(1);
@@ -375,6 +415,9 @@ export default function NewProjectScreen() {
   const [calMonth, setCalMonth] = useState(() => new Date().getMonth());
   const [startHour, setStartHour] = useState(9);
   const [endHour, setEndHour] = useState(21);
+  // my day: false — каждый по своим часам, true — все по часам создателя.
+  const [syncToMyZone, setSyncToMyZone] = useState(false);
+  const [myTimeZone] = useState(deviceTimeZone);
   // Countdown: время события и отсечки до/после с подписью кадра события.
   const [eventHour, setEventHour] = useState(12);
   const [eventMinute, setEventMinute] = useState(0);
@@ -439,6 +482,7 @@ export default function NewProjectScreen() {
               date,
               startHour,
               endHour,
+              timeZone: syncToMyZone ? myTimeZone : undefined,
             })
           : await createCountdownProject({
               owner: username,
@@ -662,7 +706,11 @@ export default function NewProjectScreen() {
           )}
 
           {step === 5 && type === 'myday' && (
-            <View style={styles.flex}>
+            <ScrollView
+              style={styles.flex}
+              contentContainerStyle={styles.scrollStep}
+              showsVerticalScrollIndicator={false}
+            >
               <FieldLabel>Start time</FieldLabel>
               <Wheel labels={HOUR_LABELS} value={startHour} onChange={setStartHour} />
 
@@ -677,6 +725,20 @@ export default function NewProjectScreen() {
                 <Text style={styles.timeError}>End time must be after start time.</Text>
               )}
 
+              <FieldLabel>Time zone</FieldLabel>
+              <ZoneOption
+                selected={!syncToMyZone}
+                onPress={() => setSyncToMyZone(false)}
+                title="Everyone uses their own time"
+                description={`Each person takes photos at ${startHour}:00, ${startHour + 1}:00… by their own clock, wherever they are.`}
+              />
+              <ZoneOption
+                selected={syncToMyZone}
+                onPress={() => setSyncToMyZone(true)}
+                title={`Everyone uses my time (${timeZoneCity(myTimeZone)})`}
+                description="Everyone takes photos at the same moment. Friends in other time zones get reminders at the matching local time."
+              />
+
               <View style={styles.bottom}>
                 <PrimaryButton
                   title="Start"
@@ -684,7 +746,7 @@ export default function NewProjectScreen() {
                   onPress={handleStart}
                 />
               </View>
-            </View>
+            </ScrollView>
           )}
 
           {step === 4 && type === 'countdown' && (
@@ -851,6 +913,16 @@ const styles = StyleSheet.create({
   typeCardSelected: {
     borderColor: palette.blue500,
     backgroundColor: '#EAF2FB',
+  },
+  zoneCard: {
+    alignItems: 'flex-start',
+    padding: 14,
+    marginBottom: 10,
+  },
+  zoneTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: colors.text,
   },
   typeIcon: {
     width: 48,

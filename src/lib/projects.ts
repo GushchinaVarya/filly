@@ -36,6 +36,9 @@ export type Project = {
   participants: string[]; // принявшие участие usernames, owner — первый
   pending: string[]; // приглашённые, ещё не ответившие на приглашение
   date?: string; // день съёмки «YYYY-MM-DD»; нет — считается сегодняшним
+  // my day: IANA-пояс создателя («Europe/Moscow»), если отсечки синхронны
+  // по его часам; нет — каждый участник снимает по своему местному времени.
+  timeZone?: string;
   slots: Slot[];
   countdownLabel?: string; // для countdown: «in 2 days»
   eventAt?: string; // countdown: ISO-момент события
@@ -67,7 +70,113 @@ export function formatDay(iso: string): string {
   return `${MONTHS_SHORT[m - 1]} ${d}`;
 }
 
-// Момент отсечки: для my day — час дня съёмки, для countdown — событие
+// ---------------------------------------------------------------------------
+// Часовые пояса
+// ---------------------------------------------------------------------------
+
+// IANA-пояс телефона, например «Europe/Moscow».
+export function deviceTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+// «Europe/Moscow» -> «Moscow», «America/New_York» -> «New York».
+export function timeZoneCity(tz: string): string {
+  return (tz.split('/').pop() ?? tz).replace(/_/g, ' ');
+}
+
+// Смещение пояса от UTC в момент ts, в миллисекундах.
+function timeZoneOffset(ts: number, tz: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric',
+  }).formatToParts(new Date(ts));
+  const get = (type: string) =>
+    Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(
+    get('year'),
+    get('month') - 1,
+    get('day'),
+    get('hour') % 24,
+    get('minute'),
+    get('second')
+  );
+  return asUtc - Math.floor(ts / 1000) * 1000;
+}
+
+// Момент, когда в поясе tz на часах y-m-d h:00.
+function zonedDate(y: number, m: number, d: number, hour: number, tz: string): Date {
+  const wall = Date.UTC(y, m - 1, d, hour, 0, 0, 0);
+  try {
+    let ts = wall - timeZoneOffset(wall, tz);
+    // Переход на летнее/зимнее время: уточняем смещение в найденный момент.
+    ts = wall - timeZoneOffset(ts, tz);
+    return new Date(ts);
+  } catch {
+    return new Date(y, m - 1, d, hour, 0, 0, 0); // неизвестный пояс
+  }
+}
+
+// Сегодняшняя дата «YYYY-MM-DD» по часам проекта: в синхронном my day —
+// в поясе создателя, иначе — по телефону.
+function projectToday(project: Project): string {
+  if (project.type === 'myday' && project.timeZone) {
+    try {
+      // en-CA форматирует дату как YYYY-MM-DD
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: project.timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date());
+    } catch {
+      // неизвестный пояс — по телефону
+    }
+  }
+  return toISODate(new Date());
+}
+
+// «7:00» — время на часах телефона; с датой, если день другой: «23:00, Nov 6».
+function localTime(date: Date, project: Project): string {
+  const time = `${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`;
+  const day = toISODate(date);
+  return project.date && day !== project.date ? `${time}, ${formatDay(day)}` : time;
+}
+
+export type SlotTimeLabel = {
+  title: string; // «10:00» или «10:00 anna's time»
+  local?: string; // «7:00 your time», если на часах зрителя другое время
+};
+
+// Подпись отсечки в ленте. В синхронном my day участники видят время
+// создателя и своё местное; сам создатель — просто время (своё местное —
+// только если он сейчас в другом поясе).
+export function slotTimeLabel(
+  project: Project,
+  slotIndex: number,
+  viewer: string | null
+): SlotTimeLabel {
+  const label = project.slots[slotIndex]?.label ?? '';
+  if (project.type !== 'myday' || !project.timeZone) return { title: label };
+  const isOwner = viewer === project.owner;
+  const title = isOwner ? label : `${label} ${project.owner}'s time`;
+  const moment = slotDateTime(project, slotIndex);
+  if (!moment) return { title };
+  const local = localTime(moment, project);
+  return local === label ? { title } : { title, local: `${local} your time` };
+}
+
+// Момент отсечки: для my day — час дня съёмки (по часам создателя, если
+// проект синхронный, иначе по часам телефона), для countdown — событие
 // плюс смещение отсечки. null, если момент вычислить нельзя.
 export function slotDateTime(project: Project, slotIndex: number): Date | null {
   const slot = project.slots[slotIndex];
@@ -80,8 +189,9 @@ export function slotDateTime(project: Project, slotIndex: number): Date | null {
   }
   const hour = parseInt(slot.label, 10);
   if (Number.isNaN(hour)) return null;
-  const iso = project.date ?? toISODate(new Date());
+  const iso = project.date ?? projectToday(project);
   const [y, m, d] = iso.split('-').map(Number);
+  if (project.timeZone) return zonedDate(y, m, d, hour, project.timeZone);
   return new Date(y, m - 1, d, hour, 0, 0, 0);
 }
 
@@ -123,6 +233,7 @@ type ProjectRow = {
   name: string;
   type: ProjectType;
   date: string | null;
+  time_zone: string | null;
   countdown_label: string | null;
   event_at: string | null;
   slot_labels: string[];
@@ -134,7 +245,7 @@ type ProjectRow = {
 };
 
 const PROJECT_SELECT = `
-  id, name, type, date, countdown_label, event_at, slot_labels, slot_offsets,
+  id, name, type, date, time_zone, countdown_label, event_at, slot_labels, slot_offsets,
   final_video,
   owner:profiles!projects_owner_id_fkey (username),
   project_members (user_id, position, status, profiles (username)),
@@ -177,6 +288,7 @@ function rowToProject(row: ProjectRow): Project {
     participants,
     pending,
     date: row.date ?? undefined,
+    timeZone: row.time_zone ?? undefined,
     slots,
     countdownLabel: row.countdown_label ?? undefined,
     eventAt: row.event_at ?? undefined,
@@ -299,7 +411,7 @@ async function insertProject(
 }
 
 // Создаёт проект my day your day с почасовыми отсечками от startHour до
-// endHour включительно.
+// endHour включительно. timeZone — пояс создателя для синхронного режима.
 export async function createProject(opts: {
   owner: string;
   name: string;
@@ -307,6 +419,7 @@ export async function createProject(opts: {
   date: string; // «YYYY-MM-DD»
   startHour: number;
   endHour: number;
+  timeZone?: string;
 }): Promise<Project> {
   const labels: string[] = [];
   for (let h = opts.startHour; h <= opts.endHour; h++) {
@@ -316,6 +429,7 @@ export async function createProject(opts: {
     type: 'myday',
     date: opts.date,
     slot_labels: labels,
+    ...(opts.timeZone ? { time_zone: opts.timeZone } : {}),
   });
 }
 
@@ -668,7 +782,7 @@ export function bannerText(project: Project): string {
     return next >= 0 ? `Next photo: ${project.slots[next].label}` : '';
   }
   // День съёмки ещё не наступил — просто говорим, когда начнётся.
-  const today = toISODate(new Date());
+  const today = projectToday(project);
   if (project.type === 'myday' && project.date && project.date > today) {
     return `Starts on ${formatDay(project.date)}`;
   }
@@ -682,7 +796,9 @@ export function bannerText(project: Project): string {
     if (!target) continue;
     const mins = Math.round((target.getTime() - now.getTime()) / 60000);
     if (mins > 0) {
-      if (!best || mins < best.mins) best = { label: slot.label, mins };
+      // В синхронном проекте — время на часах зрителя.
+      const label = project.timeZone ? localTime(target, project) : slot.label;
+      if (!best || mins < best.mins) best = { label, mins };
     } else {
       missed = true;
     }
@@ -710,7 +826,9 @@ export function minutesToNextPhoto(
     // Не принятые приглашения не торопят с фото.
     if (project.pending.includes(username)) continue;
     if (project.type === 'myday') {
-      if (project.date && project.date !== today) continue;
+      if (project.date && project.date !== (project.timeZone ? projectToday(project) : today)) {
+        continue;
+      }
     } else if (!hasTimedSlots(project)) {
       continue;
     }
@@ -761,7 +879,7 @@ export function statusLine(project: Project): string {
     if (mins > 0) return `Event in ${formatWait(mins)}`;
     return `${filledCount(project)} of ${totalCount(project)} photos`;
   }
-  if (project.date && project.date > toISODate(new Date())) {
+  if (project.date && project.date > projectToday(project)) {
     return `Starts ${formatDay(project.date)}`;
   }
   return `${filledCount(project)} of ${totalCount(project)} photos`;
